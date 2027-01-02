@@ -52,14 +52,16 @@ pub use chart::{
     parse_csv_f64_values, parse_csv_strings, update_chart_data, update_xlsx_worksheet_cells,
 };
 pub use comments::{
-    AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
-    CommentReplyItem, CommentThread, DeleteCommentResult, ensure_comments_in_content_types,
+    AddCommentPatchResult, AddCommentResult, CommentAllocState, CommentExportFormat,
+    CommentExportOptions, CommentExportReport, CommentItem, CommentReplyItem, CommentThread,
+    DeleteCommentResult, add_comment_into_patches, ensure_comments_in_content_types,
     ensure_comments_in_rels, export_comments_threads, parse_comment_export_format, parse_comments,
     parse_comments_full, resolve_comment,
 };
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
-    EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
+    EditOptions, EditReport, ParaSelector, edit_delete_paragraph,
+    edit_delete_paragraph_into_patches, edit_insert_paragraph, edit_insert_paragraph_into_patches,
     edit_replace_text, edit_replace_text_into_patches, edit_replace_text_with_opts,
     resolve_paragraph,
 };
@@ -79,9 +81,9 @@ pub use figure::{
     replace_figure_media_in_drawing, resolve_part_image_rels, section_textwidth_emu,
 };
 pub use footnotes::{
-    AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem, NoteKind, add_note,
-    convert_note, delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
-    list_notes,
+    AddNotePatchResult, AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem,
+    NoteKind, add_note, add_note_into_patches, convert_note, delete_note_with_opts,
+    ensure_notes_in_content_types, ensure_notes_in_rels, list_notes, max_note_id,
 };
 pub use format::{
     AlignKind, CleanOutlineReport, CleanUnusedFontsReport, CleanedOutlinePara, DocGridKind,
@@ -96,9 +98,10 @@ pub use format::{
     replace_font_in_font_table, replace_font_in_xml, resolve_scope,
 };
 pub use hyperlinks::{
-    AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
-    UpdateHyperlinkResult, add_hyperlink, find_non_hyperlink_rel_error, list_hyperlinks,
-    update_hyperlink, validate_hyperlinks, validate_hyperlinks_from_scan,
+    AddHyperlinkPatchResult, AddHyperlinkResult, BrokenHyperlink, HyperlinkItem,
+    UpdateHyperlinkOptions, UpdateHyperlinkResult, add_hyperlink, add_hyperlink_into_patches,
+    find_non_hyperlink_rel_error, list_hyperlinks, max_rel_id_in_rels, update_hyperlink,
+    validate_hyperlinks, validate_hyperlinks_from_scan,
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
@@ -175,6 +178,7 @@ pub use styles::{
     HardenBibliographyStyleReport, HardenTocStylesOptions, HardenTocStylesReport, StyleDef,
     StyleImportOptions, StyleImportReport, StyleSpec, TocInsertOptions, TocInsertReport, TocKind,
     apply_paragraph_style, clear_direct_formatting, clear_direct_formatting_for_indices,
+    clear_direct_formatting_into_patches, clear_direct_formatting_paras_into_patches,
     create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
     ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
     harden_bibliography_paragraphs, harden_bibliography_paragraphs_with_opts,
@@ -185,12 +189,14 @@ pub use styles::{
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
     TableFromCsvOptions, TableFromCsvReport, TableHAlign, TablePreset, TablePropsSpec,
-    parse_delimited_csv, table_append_row, table_convert_to_text, table_delete_row,
-    table_delete_row_tracked, table_delete_row_with_opts, table_export, table_from_csv,
-    table_insert_row, table_merge_cells, table_set_cell, table_set_cell_into_patches,
-    table_set_col_widths, table_set_formula, table_set_props, table_split_cell, table_style_preset,
-    table_style_three_line, table_style_three_line_with_opts, toggle_checkbox,
-    toggle_checkbox_into_patches,
+    parse_delimited_csv, table_append_row, table_append_row_into_patches, table_convert_to_text,
+    table_delete_row, table_delete_row_tracked, table_delete_row_with_opts, table_export,
+    table_from_csv, table_insert_row, table_merge_cells, table_set_cell,
+    table_set_cell_into_patches, table_set_col_widths,
+    table_set_col_widths_in_section_into_patches, table_set_col_widths_into_patches,
+    table_set_formula, table_set_props, table_set_props_into_patches, table_split_cell,
+    table_style_preset, table_style_preset_into_patches, table_style_three_line,
+    table_style_three_line_with_opts, toggle_checkbox, toggle_checkbox_into_patches,
 };
 pub use template::{
     TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateOccurrence,

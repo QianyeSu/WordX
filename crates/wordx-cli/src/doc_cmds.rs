@@ -55,7 +55,7 @@ use crate::output::{
     escape_terminal_text, write_stdout_str,
 };
 
-fn expand_self_closing_root_tag(xml: &str, root_tag: &str) -> String {
+pub(crate) fn expand_self_closing_root_tag(xml: &str, root_tag: &str) -> String {
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;

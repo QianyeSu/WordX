@@ -1155,6 +1155,7 @@ pub struct CommentAddCliReport {
     pub destination: Option<String>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_comments_add(
     pkg: &mut DocxPackage,

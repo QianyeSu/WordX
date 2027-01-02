@@ -9,13 +9,20 @@ use wordx_review::edit::{
     edit_replace_text_into_patches,
 };
 use wordx_review::{
-    AlignKind, EditOptions, EditReport, FormatPreset, FormatReport, HeaderFooterSlot, IndentSpec,
-    LineNumberMode, LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind,
-    ParaFormatSpec, ParaScope, ParaSelector, RichMode, TextFormatSpec, edit_delete_paragraph,
-    edit_insert_paragraph, format_page, format_para_into_patches, format_preset,
-    format_text_into_patches, normalize_color, parse_font_size_pt, parse_length_twips,
-    parse_pt_value, resolve_paragraph, resolve_scope, table_append_row,
-    table_set_cell_into_patches, toggle_checkbox_into_patches,
+    AddCommentPatchResult, AddHyperlinkPatchResult, AddNotePatchResult, AlignKind,
+    CommentAllocState, EditOptions, EditReport, FormatPreset, FormatReport, HeaderFooterSlot,
+    IndentSpec, LineNumberMode, LineSpacingSpec, MetaSetSpec, NoteKind, OrientationKind,
+    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, RichMode, TablePreset,
+    TablePropsSpec, TextFormatSpec, add_comment_into_patches, add_hyperlink_into_patches,
+    add_note_into_patches, clear_direct_formatting_paras_into_patches,
+    edit_delete_paragraph_into_patches, edit_insert_paragraph_into_patches,
+    ensure_comments_in_content_types, ensure_comments_in_rels, ensure_notes_in_content_types,
+    ensure_notes_in_rels, format_page, format_para_into_patches, format_preset,
+    format_text_into_patches, max_note_id, max_rel_id_in_rels, normalize_color, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, resolve_paragraph, resolve_scope,
+    table_append_row_into_patches, table_set_cell_into_patches,
+    table_set_col_widths_in_section_into_patches, table_set_props_into_patches,
+    table_style_preset_into_patches, toggle_checkbox_into_patches,
 };
 use wordx_span::{DocumentIndex, OMML_NS_URI, PatchSet, ensure_part_xmlns};
 
@@ -25,27 +32,27 @@ use crate::cite_cmds::{
     parse_preview_cite_style, resolve_inject_display_and_locator_label,
 };
 use crate::commands::{
-    CommitOptions, apply_cite_unlink, commit_package, parse_unlink_scope, resolve_part_path,
-    strip_comments_from_package,
+    CommitOptions, apply_cite_unlink, commit_package, parse_range, parse_unlink_scope,
+    resolve_part_path, strip_comments_from_package,
 };
 use crate::doc_cmds::{
-    PreparedSplit, apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add,
-    apply_list_add, apply_meta_set_pkg, apply_sanitize, parse_custom_json_value, prepare_split,
+    PreparedSplit, apply_footnote_delete_with_opts, apply_list_add, apply_meta_set_pkg,
+    apply_sanitize, expand_self_closing_root_tag, parse_custom_json_value, prepare_split,
 };
-use crate::edit_cmds::{apply_comments_add, apply_edit_append_md};
+use crate::edit_cmds::apply_edit_append_md;
 use crate::figure_cmds::{
     XrefReorderOptions, apply_figure_insert, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
-    apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
-    apply_format_style_set, apply_format_toc, apply_header_footer_set, build_para_scope,
+    apply_format_landscape, apply_format_page_break, apply_format_page_num, apply_format_style_set,
+    apply_format_toc, apply_header_footer_set, build_para_scope,
 };
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_insert_row, apply_table_link, apply_table_merge,
-    apply_table_props, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
-    apply_table_widths, build_table_props_spec, parse_usize_list,
+    apply_table_reorder, apply_table_split, apply_table_sync, build_table_props_spec,
+    parse_usize_list,
 };
 
 fn deserialize_opt_pt_value<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
@@ -831,21 +838,130 @@ struct BatchSessionStats {
     non_doc_parse_count: usize,
 }
 
+const EMPTY_DOC_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogicalPara {
+    Base(usize),
+    PendingInserted,
+}
+
+#[derive(Debug, Default)]
+struct CachedSidecar {
+    loaded: bool,
+    xml: Option<String>,
+    dirty: bool,
+}
+
+impl CachedSidecar {
+    fn get_or_load(&mut self, pkg: &DocxPackage, part: &str) -> Result<Option<&str>, String> {
+        if !self.loaded {
+            self.xml = if pkg.has_part(part) {
+                Some(pkg.read_part_string(part).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            self.loaded = true;
+        }
+        Ok(self.xml.as_deref())
+    }
+
+    fn set(&mut self, xml: String) {
+        self.xml = Some(xml);
+        self.loaded = true;
+        self.dirty = true;
+    }
+
+    fn write_if_dirty(&mut self, pkg: &mut DocxPackage, part: &str) {
+        if self.dirty {
+            if let Some(ref xml) = self.xml {
+                pkg.set_part_string(part, xml);
+            }
+            self.dirty = false;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SidecarCache {
+    comments: CachedSidecar,
+    comments_ext: CachedSidecar,
+    comments_ids: CachedSidecar,
+    comments_extensible: CachedSidecar,
+    footnotes: CachedSidecar,
+    endnotes: CachedSidecar,
+    doc_rels: CachedSidecar,
+    content_types: CachedSidecar,
+    comment_alloc: Option<CommentAllocState>,
+    next_footnote_id: Option<u64>,
+    next_endnote_id: Option<u64>,
+    next_rel_id: Option<usize>,
+    comments_registered_ct: bool,
+    comments_registered_rels: bool,
+    footnotes_registered_ct: bool,
+    footnotes_registered_rels: bool,
+    endnotes_registered_ct: bool,
+    endnotes_registered_rels: bool,
+}
+
+impl SidecarCache {
+    fn sync_to_package(&mut self, pkg: &mut DocxPackage) {
+        self.comments.write_if_dirty(pkg, "word/comments.xml");
+        self.comments_ext
+            .write_if_dirty(pkg, "word/commentsExtended.xml");
+        self.comments_ids
+            .write_if_dirty(pkg, "word/commentsIds.xml");
+        self.comments_extensible
+            .write_if_dirty(pkg, "word/commentsExtensible.xml");
+        self.footnotes.write_if_dirty(pkg, "word/footnotes.xml");
+        self.endnotes.write_if_dirty(pkg, "word/endnotes.xml");
+        self.doc_rels
+            .write_if_dirty(pkg, "word/_rels/document.xml.rels");
+        self.content_types
+            .write_if_dirty(pkg, "[Content_Types].xml");
+    }
+
+    fn sync_comment_sidecars_and_invalidate(&mut self, pkg: &mut DocxPackage) {
+        self.comments.write_if_dirty(pkg, "word/comments.xml");
+        self.comments_ext
+            .write_if_dirty(pkg, "word/commentsExtended.xml");
+        self.comments_ids
+            .write_if_dirty(pkg, "word/commentsIds.xml");
+        self.comments_extensible
+            .write_if_dirty(pkg, "word/commentsExtensible.xml");
+        self.comments = CachedSidecar::default();
+        self.comments_ext = CachedSidecar::default();
+        self.comments_ids = CachedSidecar::default();
+        self.comments_extensible = CachedSidecar::default();
+        self.comment_alloc = None;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Owns the active `word/document.xml` buffer, its cached [`DocumentIndex`],
-/// pending disjoint [`PatchSet`], dirty-target sets, and monotonic Track Changes
-/// `w:id` counter across a `wordx batch` execution.
+/// pending disjoint [`PatchSet`], dirty-target sets, logical paragraph-index map,
+/// cached sidecar XML parts, and monotonic Track Changes `w:id` counter across
+/// a `wordx batch` execution.
 struct BatchDocSession {
     doc_xml: Option<String>,
     index: Option<DocumentIndex>,
     pending_patches: PatchSet,
+    logical_paras: Vec<LogicalPara>,
+    pending_insert_offsets: HashSet<usize>,
     dirty_paras: HashSet<usize>,
     dirty_tables: HashSet<usize>,
     tables_with_dirty_paras: HashSet<usize>,
     has_dirty_text_edits: bool,
     has_dirty_style_edits: bool,
+    has_structural_para_edits: bool,
+    has_dirty_table_structure: bool,
     next_rev_id: u64,
     needs_math_ns: bool,
     synced_to_pkg: bool,
+    sidecars: SidecarCache,
     stats: BatchSessionStats,
 }
 
@@ -881,20 +997,27 @@ impl BatchDocSession {
             doc_xml: None,
             index: None,
             pending_patches: PatchSet::new(),
+            logical_paras: Vec::new(),
+            pending_insert_offsets: HashSet::new(),
             dirty_paras: HashSet::new(),
             dirty_tables: HashSet::new(),
             tables_with_dirty_paras: HashSet::new(),
             has_dirty_text_edits: false,
             has_dirty_style_edits: false,
+            has_structural_para_edits: false,
+            has_dirty_table_structure: false,
             next_rev_id: 0,
             needs_math_ns: false,
             synced_to_pkg: true,
+            sidecars: SidecarCache::default(),
             stats: BatchSessionStats::default(),
         }
     }
 
     fn has_dirty_targets(&self) -> bool {
-        !self.dirty_paras.is_empty() || !self.dirty_tables.is_empty()
+        !self.dirty_paras.is_empty()
+            || !self.dirty_tables.is_empty()
+            || self.has_structural_para_edits
     }
 
     fn ensure_doc_xml(&mut self, pkg: &DocxPackage) -> Result<&str, String> {
@@ -928,6 +1051,9 @@ impl BatchDocSession {
             self.next_rev_id = self
                 .next_rev_id
                 .max(idx.revision_stats.max_id.saturating_add(1));
+            self.logical_paras = (0..idx.paragraphs.len()).map(LogicalPara::Base).collect();
+            self.has_structural_para_edits = false;
+            self.pending_insert_offsets.clear();
             self.index = Some(idx);
         }
         let xml = self
@@ -988,6 +1114,25 @@ impl BatchDocSession {
             .any(|&dt| table_has_ancestor(idx, dt, t_idx))
     }
 
+    fn mark_table_ancestors_dirty(
+        tables_with_dirty_paras: &mut HashSet<usize>,
+        idx: &DocumentIndex,
+        mut t_idx: usize,
+    ) {
+        let mut hops = 0usize;
+        let limit = idx.tables.len();
+        while hops <= limit {
+            tables_with_dirty_paras.insert(t_idx);
+            match idx.tables.get(t_idx).and_then(|t| t.parent_table_idx) {
+                Some(parent) => {
+                    t_idx = parent;
+                    hops += 1;
+                }
+                None => break,
+            }
+        }
+    }
+
     fn mark_para_dirty_in_sets(
         dirty_paras: &mut HashSet<usize>,
         tables_with_dirty_paras: &mut HashSet<usize>,
@@ -995,30 +1140,26 @@ impl BatchDocSession {
         p_idx: usize,
     ) {
         dirty_paras.insert(p_idx);
-        if let Some(mut t_idx) = idx.paragraphs.get(p_idx).and_then(|p| p.table_idx) {
-            let mut hops = 0usize;
-            let limit = idx.tables.len();
-            while hops <= limit {
-                tables_with_dirty_paras.insert(t_idx);
-                match idx.tables.get(t_idx).and_then(|t| t.parent_table_idx) {
-                    Some(parent) => {
-                        t_idx = parent;
-                        hops += 1;
-                    }
-                    None => break,
-                }
-            }
+        if let Some(t_idx) = idx.paragraphs.get(p_idx).and_then(|p| p.table_idx) {
+            Self::mark_table_ancestors_dirty(tables_with_dirty_paras, idx, t_idx);
         }
+    }
+
+    fn clear_dirty_tracking(&mut self) {
+        self.dirty_paras.clear();
+        self.dirty_tables.clear();
+        self.tables_with_dirty_paras.clear();
+        self.pending_insert_offsets.clear();
+        self.has_dirty_text_edits = false;
+        self.has_dirty_style_edits = false;
+        self.has_structural_para_edits = false;
+        self.has_dirty_table_structure = false;
+        self.needs_math_ns = false;
     }
 
     fn flush_patches(&mut self) -> Result<(), String> {
         if self.pending_patches.is_empty() {
-            self.dirty_paras.clear();
-            self.dirty_tables.clear();
-            self.tables_with_dirty_paras.clear();
-            self.has_dirty_text_edits = false;
-            self.has_dirty_style_edits = false;
-            self.needs_math_ns = false;
+            self.clear_dirty_tracking();
             return Ok(());
         }
         let doc_xml = self
@@ -1035,13 +1176,9 @@ impl BatchDocSession {
         }
         self.doc_xml = Some(updated);
         self.index = None;
+        self.logical_paras.clear();
         self.pending_patches = PatchSet::new();
-        self.dirty_paras.clear();
-        self.dirty_tables.clear();
-        self.tables_with_dirty_paras.clear();
-        self.has_dirty_text_edits = false;
-        self.has_dirty_style_edits = false;
-        self.needs_math_ns = false;
+        self.clear_dirty_tracking();
         self.synced_to_pkg = false;
         self.stats.flush_count += 1;
         Ok(())
@@ -1050,6 +1187,8 @@ impl BatchDocSession {
     fn replace_doc_xml(&mut self, updated: String) {
         self.doc_xml = Some(updated);
         self.index = None;
+        self.logical_paras.clear();
+        self.clear_dirty_tracking();
         self.synced_to_pkg = false;
     }
 
@@ -1062,21 +1201,244 @@ impl BatchDocSession {
             }
             self.synced_to_pkg = true;
         }
+        self.sidecars.sync_to_package(pkg);
         Ok(())
     }
 
     fn invalidate_after_pkg_mutation(&mut self) {
         self.doc_xml = None;
         self.index = None;
+        self.logical_paras.clear();
         self.pending_patches = PatchSet::new();
-        self.dirty_paras.clear();
-        self.dirty_tables.clear();
-        self.tables_with_dirty_paras.clear();
-        self.has_dirty_text_edits = false;
-        self.has_dirty_style_edits = false;
+        self.clear_dirty_tracking();
         self.next_rev_id = 0;
-        self.needs_math_ns = false;
         self.synced_to_pkg = true;
+        self.sidecars.clear();
+    }
+
+    /// Resolves `selector` against the logical paragraph map, flushing `pending_patches`
+    /// and rebuilding `DocumentIndex` whenever the target is `PendingInserted`, conflicts
+    /// with a dirty paragraph/table, or uses an anchor invalidated by pending edits.
+    ///
+    /// Returns `(logical_idx, base_idx)` where `base_idx` indexes into `self.index`.
+    fn resolve_logical_para_for_edit(
+        &mut self,
+        pkg: &DocxPackage,
+        selector: &ParaSelector,
+    ) -> Result<(usize, usize), String> {
+        if self.has_dirty_table_structure
+            || (matches!(selector, ParaSelector::Anchor(_)) && self.has_dirty_targets())
+        {
+            self.flush_patches()?;
+        }
+        self.ensure_index(pkg)?;
+
+        enum Resolution {
+            Ready(usize, usize),
+            NeedsFlush,
+        }
+
+        let res = {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            match selector {
+                ParaSelector::Index(logical_idx) => {
+                    match self.logical_paras.get(*logical_idx).copied() {
+                        Some(LogicalPara::Base(base_idx)) => {
+                            if self.para_conflicts(idx, base_idx) {
+                                Resolution::NeedsFlush
+                            } else {
+                                Resolution::Ready(*logical_idx, base_idx)
+                            }
+                        }
+                        Some(LogicalPara::PendingInserted) => Resolution::NeedsFlush,
+                        None => {
+                            if self.has_structural_para_edits {
+                                Resolution::NeedsFlush
+                            } else {
+                                let p =
+                                    resolve_paragraph(idx, selector).map_err(|e| e.to_string())?;
+                                Resolution::Ready(p.index, p.index)
+                            }
+                        }
+                    }
+                }
+                ParaSelector::Anchor(_) => {
+                    let p = resolve_paragraph(idx, selector).map_err(|e| e.to_string())?;
+                    Resolution::Ready(p.index, p.index)
+                }
+                ParaSelector::ParaId(_) | ParaSelector::Bookmark(_) => {
+                    match resolve_paragraph(idx, selector) {
+                        Ok(p) => {
+                            let logical_idx = self
+                                .logical_paras
+                                .iter()
+                                .position(|&lp| lp == LogicalPara::Base(p.index));
+                            match logical_idx {
+                                Some(li) if !self.para_conflicts(idx, p.index) => {
+                                    Resolution::Ready(li, p.index)
+                                }
+                                _ => Resolution::NeedsFlush,
+                            }
+                        }
+                        Err(e) => {
+                            if self.has_structural_para_edits {
+                                Resolution::NeedsFlush
+                            } else {
+                                return Err(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match res {
+            Resolution::Ready(li, bi) => Ok((li, bi)),
+            Resolution::NeedsFlush => {
+                self.flush_patches()?;
+                self.ensure_index(pkg)?;
+                let idx = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+                let p = resolve_paragraph(idx, selector).map_err(|e| e.to_string())?;
+                Ok((p.index, p.index))
+            }
+        }
+    }
+
+    fn prepare_table_edit(&mut self, pkg: &DocxPackage, table: usize) -> Result<(), String> {
+        self.ensure_index(pkg)?;
+        let needs_flush = {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            self.table_conflicts(idx, table)
+        };
+        if needs_flush {
+            self.flush_patches()?;
+            self.ensure_index(pkg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_scope_base_indices(
+        &mut self,
+        pkg: &DocxPackage,
+        all: bool,
+        include_tables: bool,
+        range: Option<&str>,
+        para: Option<&str>,
+        anchor: Option<&str>,
+        style: Option<&str>,
+    ) -> Result<Vec<usize>, String> {
+        if self.has_dirty_table_structure {
+            self.flush_patches()?;
+        }
+        self.ensure_index(pkg)?;
+        let scope = build_para_scope(
+            self.logical_paras.len(),
+            all,
+            include_tables,
+            range,
+            para,
+            anchor,
+            style,
+        )?;
+        if (scope_has_anchor(&scope) && self.has_dirty_targets())
+            || (matches!(scope, ParaScope::Style(_)) && self.has_dirty_style_edits)
+            || (matches!(scope, ParaScope::All { .. }) && self.has_structural_para_edits)
+        {
+            self.flush_patches()?;
+            self.ensure_index(pkg)?;
+        }
+        let mapped: Option<Vec<usize>> = if !self.has_structural_para_edits {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            let indices = resolve_scope(idx, &scope).map_err(|e| e.to_string())?;
+            if indices.iter().any(|&p_idx| self.para_conflicts(idx, p_idx)) {
+                None
+            } else {
+                Some(indices)
+            }
+        } else {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            let logical_targets: Option<Vec<usize>> = match &scope {
+                ParaScope::Range(s, e) => {
+                    let mut out = Vec::with_capacity(e.saturating_sub(*s));
+                    let mut ok = true;
+                    for li in *s..(*e).min(self.logical_paras.len()) {
+                        match self.logical_paras[li] {
+                            LogicalPara::Base(bi) if !self.para_conflicts(idx, bi) => out.push(bi),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(out)
+                }
+                ParaScope::Single(ParaSelector::Index(li)) => {
+                    match self.logical_paras.get(*li).copied() {
+                        Some(LogicalPara::Base(bi)) if !self.para_conflicts(idx, bi) => {
+                            Some(vec![bi])
+                        }
+                        _ => None,
+                    }
+                }
+                ParaScope::List(sels) => {
+                    let mut out = Vec::with_capacity(sels.len());
+                    let mut ok = true;
+                    for s in sels {
+                        if let ParaSelector::Index(li) = s
+                            && let Some(LogicalPara::Base(bi)) =
+                                self.logical_paras.get(*li).copied()
+                            && !self.para_conflicts(idx, bi)
+                        {
+                            out.push(bi);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some(out)
+                }
+                _ => None,
+            };
+            logical_targets
+        };
+
+        match mapped {
+            Some(indices) => Ok(indices),
+            None => {
+                self.flush_patches()?;
+                self.ensure_index(pkg)?;
+                let idx = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+                let refreshed_scope = build_para_scope(
+                    idx.paragraphs.len(),
+                    all,
+                    include_tables,
+                    range,
+                    para,
+                    anchor,
+                    style,
+                )?;
+                resolve_scope(idx, &refreshed_scope).map_err(|e| e.to_string())
+            }
+        }
     }
 
     fn with_synced_package<T, F>(
@@ -1094,22 +1456,6 @@ impl BatchDocSession {
         let res = f(pkg)?;
         self.invalidate_after_pkg_mutation();
         Ok(res)
-    }
-
-    fn with_indexed_doc_mutation<T, E, F>(
-        &mut self,
-        pkg: &DocxPackage,
-        mutate: F,
-    ) -> Result<T, String>
-    where
-        E: std::fmt::Display,
-        F: FnOnce(&str, &DocumentIndex) -> Result<(String, T), E>,
-    {
-        self.flush_patches()?;
-        let (doc_xml, idx) = self.ensure_index(pkg)?;
-        let (updated, rep) = mutate(doc_xml, idx).map_err(|e| e.to_string())?;
-        self.replace_doc_xml(updated);
-        Ok(rep)
     }
 
     fn with_doc_xml_mutation<T, E, F>(&mut self, pkg: &DocxPackage, mutate: F) -> Result<T, String>
@@ -1134,24 +1480,7 @@ impl BatchDocSession {
         all: bool,
         opts: &ReplaceTextOptions,
     ) -> Result<ReplaceTextReport, String> {
-        if !self.dirty_tables.is_empty()
-            || (matches!(selector, ParaSelector::Anchor(_)) && self.has_dirty_targets())
-        {
-            self.flush_patches()?;
-        }
-        self.ensure_index(pkg)?;
-        let needs_flush = {
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            let para = resolve_paragraph(idx, selector).map_err(|e| e.to_string())?;
-            self.para_conflicts(idx, para.index)
-        };
-        if needs_flush {
-            self.flush_patches()?;
-            self.ensure_index(pkg)?;
-        }
+        let (logical_idx, base_idx) = self.resolve_logical_para_for_edit(pkg, selector)?;
         let doc_xml = self
             .doc_xml
             .as_deref()
@@ -1160,10 +1489,10 @@ impl BatchDocSession {
             .index
             .as_ref()
             .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-        let (rep, needs_math_ns) = edit_replace_text_into_patches(
+        let (mut rep, needs_math_ns) = edit_replace_text_into_patches(
             doc_xml,
             idx,
-            selector,
+            &ParaSelector::Index(base_idx),
             old,
             new,
             all,
@@ -1178,9 +1507,513 @@ impl BatchDocSession {
             &mut self.dirty_paras,
             &mut self.tables_with_dirty_paras,
             idx,
-            rep.base.para_idx,
+            base_idx,
         );
+        rep.base.para_idx = logical_idx;
         Ok(rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_insert_paragraph(
+        &mut self,
+        pkg: &DocxPackage,
+        selector: &ParaSelector,
+        before: bool,
+        text: &str,
+        opts: &EditOptions,
+    ) -> Result<EditReport, String> {
+        let (mut logical_idx, mut base_idx) = self.resolve_logical_para_for_edit(pkg, selector)?;
+        let target_offset = {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            let para = &idx.paragraphs[base_idx];
+            if before {
+                para.span.start
+            } else {
+                para.span.end
+            }
+        };
+        if self.pending_insert_offsets.contains(&target_offset) {
+            self.flush_patches()?;
+            let (li, bi) = self.resolve_logical_para_for_edit(pkg, selector)?;
+            logical_idx = li;
+            base_idx = bi;
+        }
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let (mut rep, needs_math_ns, insert_offset) = edit_insert_paragraph_into_patches(
+            doc_xml,
+            idx,
+            &ParaSelector::Index(base_idx),
+            before,
+            text,
+            opts,
+            &mut self.pending_patches,
+            &mut self.next_rev_id,
+        )
+        .map_err(|e| e.to_string())?;
+        self.needs_math_ns |= needs_math_ns;
+        self.pending_insert_offsets.insert(insert_offset);
+        let insert_pos = if before { logical_idx } else { logical_idx + 1 };
+        self.logical_paras
+            .insert(insert_pos, LogicalPara::PendingInserted);
+        self.has_structural_para_edits = true;
+        self.has_dirty_text_edits = true;
+        self.has_dirty_style_edits = true;
+        if let Some(t_idx) = idx.paragraphs[base_idx].table_idx {
+            Self::mark_table_ancestors_dirty(&mut self.tables_with_dirty_paras, idx, t_idx);
+        }
+        rep.para_idx = logical_idx;
+        Ok(rep)
+    }
+
+    fn apply_delete_paragraph(
+        &mut self,
+        pkg: &DocxPackage,
+        selector: &ParaSelector,
+        opts: &EditOptions,
+    ) -> Result<EditReport, String> {
+        let (mut logical_idx, mut base_idx) = self.resolve_logical_para_for_edit(pkg, selector)?;
+        if !opts.track_changes {
+            let needs_table_flush = {
+                let idx = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+                idx.paragraphs[base_idx]
+                    .table_idx
+                    .is_some_and(|t_idx| self.table_conflicts(idx, t_idx))
+            };
+            if needs_table_flush {
+                self.flush_patches()?;
+                let (li, bi) = self.resolve_logical_para_for_edit(pkg, selector)?;
+                logical_idx = li;
+                base_idx = bi;
+            }
+        }
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let mut rep = edit_delete_paragraph_into_patches(
+            doc_xml,
+            idx,
+            &ParaSelector::Index(base_idx),
+            opts,
+            &mut self.pending_patches,
+            &mut self.next_rev_id,
+        )
+        .map_err(|e| e.to_string())?;
+        Self::mark_para_dirty_in_sets(
+            &mut self.dirty_paras,
+            &mut self.tables_with_dirty_paras,
+            idx,
+            base_idx,
+        );
+        if !opts.track_changes {
+            self.logical_paras.remove(logical_idx);
+            self.has_structural_para_edits = true;
+        }
+        self.has_dirty_text_edits = true;
+        self.has_dirty_style_edits = true;
+        rep.para_idx = logical_idx;
+        Ok(rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_comments_add(
+        &mut self,
+        pkg: &DocxPackage,
+        para: Option<&str>,
+        anchor: Option<&str>,
+        target_text: Option<&str>,
+        text: &str,
+        author: &str,
+        initials: Option<&str>,
+        reply_to: Option<&str>,
+    ) -> Result<AddCommentPatchResult, String> {
+        let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let (logical_idx, base_idx) = self.resolve_logical_para_for_edit(pkg, &selector)?;
+
+        let existing_comments = self
+            .sidecars
+            .comments
+            .get_or_load(pkg, "word/comments.xml")?
+            .map(str::to_string);
+        let existing_ext = self
+            .sidecars
+            .comments_ext
+            .get_or_load(pkg, "word/commentsExtended.xml")?
+            .map(str::to_string);
+        let existing_ids = self
+            .sidecars
+            .comments_ids
+            .get_or_load(pkg, "word/commentsIds.xml")?
+            .map(str::to_string);
+        let existing_extensible = self
+            .sidecars
+            .comments_extensible
+            .get_or_load(pkg, "word/commentsExtensible.xml")?
+            .map(str::to_string);
+
+        if self.sidecars.comment_alloc.is_none() {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            let state = CommentAllocState::from_parts(
+                idx,
+                existing_comments.as_deref(),
+                existing_ext.as_deref(),
+                existing_ids.as_deref(),
+                existing_extensible.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            self.sidecars.comment_alloc = Some(state);
+        }
+
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let alloc_state = self
+            .sidecars
+            .comment_alloc
+            .as_mut()
+            .ok_or_else(|| "missing comment allocation state".to_string())?;
+
+        let mut res = add_comment_into_patches(
+            doc_xml,
+            idx,
+            existing_comments.as_deref(),
+            existing_ext.as_deref(),
+            existing_ids.as_deref(),
+            existing_extensible.as_deref(),
+            &ParaSelector::Index(base_idx),
+            None,
+            target_text,
+            text,
+            author,
+            initials,
+            reply_to,
+            None,
+            &mut self.pending_patches,
+            alloc_state,
+            &mut self.next_rev_id,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Self::mark_para_dirty_in_sets(
+            &mut self.dirty_paras,
+            &mut self.tables_with_dirty_paras,
+            idx,
+            base_idx,
+        );
+        self.sidecars.comments.set(res.updated_comments_xml.clone());
+        if let Some(ref xml) = res.updated_comments_ext_xml {
+            self.sidecars.comments_ext.set(xml.clone());
+        }
+        if let Some(ref xml) = res.updated_comments_ids_xml {
+            self.sidecars.comments_ids.set(xml.clone());
+        }
+        if let Some(ref xml) = res.updated_comments_extensible_xml {
+            self.sidecars.comments_extensible.set(xml.clone());
+        }
+
+        if !self.sidecars.comments_registered_ct {
+            if let Some(ct) = self
+                .sidecars
+                .content_types
+                .get_or_load(pkg, "[Content_Types].xml")?
+            {
+                let (ct2, changed) =
+                    ensure_comments_in_content_types(ct).map_err(|e| e.to_string())?;
+                if changed {
+                    self.sidecars.content_types.set(ct2);
+                }
+            }
+            self.sidecars.comments_registered_ct = true;
+        }
+        if !self.sidecars.comments_registered_rels {
+            if let Some(rels) = self
+                .sidecars
+                .doc_rels
+                .get_or_load(pkg, "word/_rels/document.xml.rels")?
+            {
+                let (rels2, changed) = ensure_comments_in_rels(rels).map_err(|e| e.to_string())?;
+                if changed {
+                    self.sidecars.doc_rels.set(rels2);
+                    self.sidecars.next_rel_id = None;
+                }
+            }
+            self.sidecars.comments_registered_rels = true;
+        }
+
+        res.para_idx = logical_idx;
+        Ok(res)
+    }
+
+    fn apply_link_add(
+        &mut self,
+        pkg: &DocxPackage,
+        para: Option<&str>,
+        anchor: Option<&str>,
+        target_text: &str,
+        url: &str,
+    ) -> Result<AddHyperlinkPatchResult, String> {
+        let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let (logical_idx, base_idx) = self.resolve_logical_para_for_edit(pkg, &selector)?;
+
+        let rels_xml = match self
+            .sidecars
+            .doc_rels
+            .get_or_load(pkg, "word/_rels/document.xml.rels")?
+        {
+            Some(existing) => existing.to_string(),
+            None => EMPTY_DOC_RELS_XML.to_string(),
+        };
+        if self.sidecars.next_rel_id.is_none() {
+            let max_id = max_rel_id_in_rels(&rels_xml).map_err(|e| e.to_string())?;
+            self.sidecars.next_rel_id = Some(max_id + 1);
+        }
+
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let mut res = add_hyperlink_into_patches(
+            doc_xml,
+            idx,
+            &rels_xml,
+            &ParaSelector::Index(base_idx),
+            target_text,
+            url,
+            &mut self.pending_patches,
+            self.sidecars.next_rel_id.as_mut(),
+            &mut self.next_rev_id,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Self::mark_para_dirty_in_sets(
+            &mut self.dirty_paras,
+            &mut self.tables_with_dirty_paras,
+            idx,
+            base_idx,
+        );
+        self.sidecars.doc_rels.set(res.updated_rels_xml.clone());
+        res.para_idx = logical_idx;
+        Ok(res)
+    }
+
+    fn apply_footnote_add(
+        &mut self,
+        pkg: &DocxPackage,
+        para: Option<&str>,
+        anchor: Option<&str>,
+        after: Option<&str>,
+        text: &str,
+        endnote: bool,
+    ) -> Result<AddNotePatchResult, String> {
+        let kind = if endnote {
+            NoteKind::Endnote
+        } else {
+            NoteKind::Footnote
+        };
+        let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let (logical_idx, base_idx) = self.resolve_logical_para_for_edit(pkg, &selector)?;
+
+        let existing_notes = if endnote {
+            self.sidecars
+                .endnotes
+                .get_or_load(pkg, kind.part_path())?
+                .map(str::to_string)
+        } else {
+            self.sidecars
+                .footnotes
+                .get_or_load(pkg, kind.part_path())?
+                .map(str::to_string)
+        };
+
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let next_id_slot = if endnote {
+            &mut self.sidecars.next_endnote_id
+        } else {
+            &mut self.sidecars.next_footnote_id
+        };
+        if next_id_slot.is_none() {
+            let max_id =
+                max_note_id(doc_xml, existing_notes.as_deref(), kind).map_err(|e| e.to_string())?;
+            *next_id_slot = Some(max_id + 1);
+        }
+
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let mut res = add_note_into_patches(
+            doc_xml,
+            idx,
+            existing_notes.as_deref(),
+            &ParaSelector::Index(base_idx),
+            after,
+            text,
+            kind,
+            &mut self.pending_patches,
+            next_id_slot.as_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        Self::mark_para_dirty_in_sets(
+            &mut self.dirty_paras,
+            &mut self.tables_with_dirty_paras,
+            idx,
+            base_idx,
+        );
+        if endnote {
+            self.sidecars.endnotes.set(res.updated_notes_xml.clone());
+        } else {
+            self.sidecars.footnotes.set(res.updated_notes_xml.clone());
+        }
+
+        let ct_flag = if endnote {
+            &mut self.sidecars.endnotes_registered_ct
+        } else {
+            &mut self.sidecars.footnotes_registered_ct
+        };
+        if !*ct_flag {
+            if let Some(raw_ct) = self
+                .sidecars
+                .content_types
+                .get_or_load(pkg, "[Content_Types].xml")?
+            {
+                let expanded = expand_self_closing_root_tag(raw_ct, "Types");
+                let ct_expanded = expanded != raw_ct;
+                let (ct2, changed) =
+                    ensure_notes_in_content_types(&expanded, kind).map_err(|e| e.to_string())?;
+                if changed || ct_expanded {
+                    self.sidecars.content_types.set(ct2);
+                }
+            }
+            *ct_flag = true;
+        }
+
+        let rels_flag = if endnote {
+            &mut self.sidecars.endnotes_registered_rels
+        } else {
+            &mut self.sidecars.footnotes_registered_rels
+        };
+        if !*rels_flag {
+            let existing_rels = self
+                .sidecars
+                .doc_rels
+                .get_or_load(pkg, "word/_rels/document.xml.rels")?;
+            let (rels_base, needs_write_base) = match existing_rels {
+                Some(raw) => {
+                    let expanded = expand_self_closing_root_tag(raw, "Relationships");
+                    let changed = expanded != raw;
+                    (expanded, changed)
+                }
+                None => (EMPTY_DOC_RELS_XML.to_string(), true),
+            };
+            let (rels2, changed) =
+                ensure_notes_in_rels(&rels_base, kind).map_err(|e| e.to_string())?;
+            if needs_write_base || changed {
+                self.sidecars.doc_rels.set(rels2);
+                self.sidecars.next_rel_id = None;
+            }
+            *rels_flag = true;
+        }
+
+        res.para_idx = logical_idx;
+        Ok(res)
+    }
+
+    fn apply_format_clear(&mut self, pkg: &DocxPackage, range: &str) -> Result<usize, String> {
+        if self.has_dirty_table_structure {
+            self.flush_patches()?;
+        }
+        self.ensure_index(pkg)?;
+        let (s, e) = parse_range(Some(range), self.logical_paras.len())?;
+        let mut target_indices = Vec::with_capacity(e.saturating_sub(s));
+        let mut needs_flush = false;
+        {
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            for li in s..e {
+                match self.logical_paras.get(li).copied() {
+                    Some(LogicalPara::Base(bi)) if !self.para_conflicts(idx, bi) => {
+                        target_indices.push(bi);
+                    }
+                    _ => {
+                        needs_flush = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let cleared_count = if needs_flush {
+            self.flush_patches()?;
+            self.ensure_index(pkg)?;
+            let idx = self
+                .index
+                .as_ref()
+                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+            let (rs, re) = parse_range(Some(range), idx.paragraphs.len())?;
+            target_indices = (rs..re).collect();
+            re.saturating_sub(rs)
+        } else {
+            e.saturating_sub(s)
+        };
+
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let modified_paras = clear_direct_formatting_paras_into_patches(
+            doc_xml,
+            idx,
+            &target_indices,
+            &mut self.pending_patches,
+        )
+        .map_err(|err| err.to_string())?;
+        for p_idx in modified_paras {
+            Self::mark_para_dirty_in_sets(
+                &mut self.dirty_paras,
+                &mut self.tables_with_dirty_paras,
+                idx,
+                p_idx,
+            );
+        }
+        Ok(cleared_count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1193,18 +2026,7 @@ impl BatchDocSession {
         text: &str,
         opts: &EditOptions,
     ) -> Result<EditReport, String> {
-        self.ensure_index(pkg)?;
-        let needs_flush = {
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            self.table_conflicts(idx, table)
-        };
-        if needs_flush {
-            self.flush_patches()?;
-            self.ensure_index(pkg)?;
-        }
+        self.prepare_table_edit(pkg, table)?;
         let doc_xml = self
             .doc_xml
             .as_deref()
@@ -1228,6 +2050,122 @@ impl BatchDocSession {
         self.needs_math_ns |= needs_math_ns;
         self.has_dirty_text_edits = true;
         self.has_dirty_style_edits = true;
+        self.has_dirty_table_structure = true;
+        self.dirty_tables.insert(table);
+        Ok(rep)
+    }
+
+    fn apply_table_append_row(
+        &mut self,
+        pkg: &DocxPackage,
+        table: usize,
+        cells: &[String],
+        opts: &EditOptions,
+    ) -> Result<EditReport, String> {
+        self.prepare_table_edit(pkg, table)?;
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let (rep, needs_math_ns) = table_append_row_into_patches(
+            doc_xml,
+            idx,
+            table,
+            cells,
+            opts,
+            &mut self.pending_patches,
+            &mut self.next_rev_id,
+        )
+        .map_err(|e| e.to_string())?;
+        self.needs_math_ns |= needs_math_ns;
+        self.has_dirty_text_edits = true;
+        self.has_dirty_style_edits = true;
+        self.has_dirty_table_structure = true;
+        self.dirty_tables.insert(table);
+        Ok(rep)
+    }
+
+    fn apply_table_style(
+        &mut self,
+        pkg: &DocxPackage,
+        table: usize,
+        preset: &str,
+    ) -> Result<EditReport, String> {
+        let parsed = TablePreset::parse(preset).map_err(|e| e.to_string())?;
+        self.prepare_table_edit(pkg, table)?;
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let rep = table_style_preset_into_patches(
+            doc_xml,
+            idx,
+            table,
+            parsed,
+            true,
+            true,
+            &mut self.pending_patches,
+        )
+        .map_err(|e| e.to_string())?;
+        self.dirty_tables.insert(table);
+        Ok(rep)
+    }
+
+    fn apply_table_widths(
+        &mut self,
+        pkg: &DocxPackage,
+        table: usize,
+        widths: &[u32],
+        is_percent: bool,
+    ) -> Result<(), String> {
+        self.prepare_table_edit(pkg, table)?;
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        table_set_col_widths_in_section_into_patches(
+            doc_xml,
+            idx,
+            table,
+            widths,
+            is_percent,
+            &mut self.pending_patches,
+        )
+        .map_err(|e| e.to_string())?;
+        self.dirty_tables.insert(table);
+        Ok(())
+    }
+
+    fn apply_table_props(
+        &mut self,
+        pkg: &DocxPackage,
+        table: usize,
+        spec: &TablePropsSpec,
+    ) -> Result<EditReport, String> {
+        self.prepare_table_edit(pkg, table)?;
+        let doc_xml = self
+            .doc_xml
+            .as_deref()
+            .ok_or_else(|| "missing cached word/document.xml".to_string())?;
+        let idx = self
+            .index
+            .as_ref()
+            .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
+        let rep =
+            table_set_props_into_patches(doc_xml, idx, table, spec, &mut self.pending_patches)
+                .map_err(|e| e.to_string())?;
         self.dirty_tables.insert(table);
         Ok(rep)
     }
@@ -1338,56 +2276,8 @@ impl BatchDocSession {
             &mut PatchSet,
         ) -> Result<(FormatReport, Vec<usize>), String>,
     {
-        if !self.dirty_tables.is_empty() {
-            self.flush_patches()?;
-        }
-        self.ensure_index(pkg)?;
-        let scope = {
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            build_para_scope(
-                idx.paragraphs.len(),
-                all,
-                include_tables,
-                range,
-                para,
-                anchor,
-                style,
-            )?
-        };
-        if (scope_has_anchor(&scope) && self.has_dirty_targets())
-            || (matches!(scope, ParaScope::Style(_)) && self.has_dirty_style_edits)
-        {
-            self.flush_patches()?;
-            self.ensure_index(pkg)?;
-        }
-        let mut target_indices = {
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            resolve_scope(idx, &scope).map_err(|e| e.to_string())?
-        };
-        let needs_flush = {
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            target_indices
-                .iter()
-                .any(|&p_idx| self.para_conflicts(idx, p_idx))
-        };
-        if needs_flush {
-            self.flush_patches()?;
-            self.ensure_index(pkg)?;
-            let idx = self
-                .index
-                .as_ref()
-                .ok_or_else(|| "missing cached DocumentIndex".to_string())?;
-            target_indices = resolve_scope(idx, &scope).map_err(|e| e.to_string())?;
-        }
+        let target_indices =
+            self.resolve_scope_base_indices(pkg, all, include_tables, range, para, anchor, style)?;
         let doc_xml = self
             .doc_xml
             .as_deref()
@@ -1516,9 +2406,7 @@ fn apply_insert_paragraph_op(
     };
     let opts = build_edit_options(use_track, author, mode, false, true, preserve_heading_props);
     let rep = session
-        .with_indexed_doc_mutation(pkg, |doc_xml, idx| {
-            edit_insert_paragraph(doc_xml, idx, &selector, before, text, &opts)
-        })
+        .apply_insert_paragraph(pkg, &selector, before, text, &opts)
         .map_err(|e| format!("op[{step_idx}] {op_name}: {e}"))?;
     Ok(format!("{op_name} p{}", rep.para_idx))
 }
@@ -1710,9 +2598,7 @@ fn execute_batch_script_with_stats(
                     false,
                 );
                 let rep = session
-                    .with_indexed_doc_mutation(&pkg, |doc_xml, idx| {
-                        edit_delete_paragraph(doc_xml, idx, &selector, &opts)
-                    })
+                    .apply_delete_paragraph(&pkg, &selector, &opts)
                     .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
                 details.push(format!("delete_para p{}", rep.para_idx));
             }
@@ -1764,9 +2650,7 @@ fn execute_batch_script_with_stats(
                     false,
                 );
                 session
-                    .with_indexed_doc_mutation(&pkg, |doc_xml, idx| {
-                        table_append_row(doc_xml, idx, table, &cells, &opts)
-                    })
+                    .apply_table_append_row(&pkg, table, &cells, &opts)
                     .map_err(|e| format!("op[{step_idx}] table_append_row: {e}"))?;
                 details.push(format!("table_append_row t{table} ({} cells)", cells.len()));
             }
@@ -2186,26 +3070,27 @@ fn execute_batch_script_with_stats(
                 initials,
                 reply_to,
             } => {
-                let rep =
-                    session.with_synced_package(&mut pkg, step_idx, "comments_add", |pkg| {
-                        apply_comments_add(
-                            pkg,
-                            para.as_deref(),
-                            anchor.as_deref(),
-                            target_text.as_deref(),
-                            &text,
-                            &author,
-                            initials.as_deref(),
-                            reply_to.as_deref(),
-                        )
-                        .map_err(|e| format!("op[{step_idx}] comments_add: {e}"))
-                    })?;
+                let rep = session
+                    .apply_comments_add(
+                        &pkg,
+                        para.as_deref(),
+                        anchor.as_deref(),
+                        target_text.as_deref(),
+                        &text,
+                        &author,
+                        initials.as_deref(),
+                        reply_to.as_deref(),
+                    )
+                    .map_err(|e| format!("op[{step_idx}] comments_add: {e}"))?;
                 details.push(format!(
                     "comments_add #{} on p{}",
                     rep.comment_id, rep.para_idx
                 ));
             }
             BatchOp::CommentsResolve { id, reopen } => {
+                session
+                    .sidecars
+                    .sync_comment_sidecars_and_invalidate(&mut pkg);
                 let changed = apply_comments_resolve(&mut pkg, &id, !reopen)
                     .map_err(|e| format!("op[{step_idx}] comments_resolve: {e}"))?;
                 details.push(format!(
@@ -2292,11 +3177,9 @@ fn execute_batch_script_with_stats(
                 ));
             }
             BatchOp::TableStyle { table, preset } => {
-                let rep =
-                    session.with_synced_package(&mut pkg, step_idx, "table_style", |pkg| {
-                        apply_table_style(pkg, table, &preset)
-                            .map_err(|e| format!("op[{step_idx}] table_style: {e}"))
-                    })?;
+                let rep = session
+                    .apply_table_style(&pkg, table, &preset)
+                    .map_err(|e| format!("op[{step_idx}] table_style: {e}"))?;
                 details.push(format!(
                     "table_style t{table} {preset} ({} cells)",
                     rep.replacements
@@ -2395,18 +3278,16 @@ fn execute_batch_script_with_stats(
                 text,
                 endnote,
             } => {
-                let rep =
-                    session.with_synced_package(&mut pkg, step_idx, "footnote_add", |pkg| {
-                        apply_footnote_add(
-                            pkg,
-                            para.as_deref(),
-                            anchor.as_deref(),
-                            after.as_deref(),
-                            &text,
-                            endnote,
-                        )
-                        .map_err(|e| format!("op[{step_idx}] footnote_add: {e}"))
-                    })?;
+                let rep = session
+                    .apply_footnote_add(
+                        &pkg,
+                        para.as_deref(),
+                        anchor.as_deref(),
+                        after.as_deref(),
+                        &text,
+                        endnote,
+                    )
+                    .map_err(|e| format!("op[{step_idx}] footnote_add: {e}"))?;
                 details.push(format!(
                     "footnote_add #{} (endnote={endnote}, p{})",
                     rep.id, rep.para_idx
@@ -2429,10 +3310,9 @@ fn execute_batch_script_with_stats(
                 target_text,
                 url,
             } => {
-                let rep = session.with_synced_package(&mut pkg, step_idx, "link_add", |pkg| {
-                    apply_link_add(pkg, para.as_deref(), anchor.as_deref(), &target_text, &url)
-                        .map_err(|e| format!("op[{step_idx}] link_add: {e}"))
-                })?;
+                let rep = session
+                    .apply_link_add(&pkg, para.as_deref(), anchor.as_deref(), &target_text, &url)
+                    .map_err(|e| format!("op[{step_idx}] link_add: {e}"))?;
                 details.push(format!("link_add {} -> {}", rep.r_id, rep.url));
             }
             BatchOp::Sanitize {
@@ -2582,11 +3462,9 @@ fn execute_batch_script_with_stats(
                 ));
             }
             BatchOp::FormatClear { range } => {
-                let cnt =
-                    session.with_synced_package(&mut pkg, step_idx, "format_clear", |pkg| {
-                        apply_format_clear(pkg, &range)
-                            .map_err(|e| format!("op[{step_idx}] format_clear: {e}"))
-                    })?;
+                let cnt = session
+                    .apply_format_clear(&pkg, &range)
+                    .map_err(|e| format!("op[{step_idx}] format_clear: {e}"))?;
                 details.push(format!("format_clear ({cnt} paras)"));
             }
             BatchOp::FormatToc { kind, after, title } => {
@@ -2621,10 +3499,9 @@ fn execute_batch_script_with_stats(
                 widths,
                 percent,
             } => {
-                session.with_synced_package(&mut pkg, step_idx, "table_widths", |pkg| {
-                    apply_table_widths(pkg, table, &widths, percent)
-                        .map_err(|e| format!("op[{step_idx}] table_widths: {e}"))
-                })?;
+                session
+                    .apply_table_widths(&pkg, table, &widths, percent)
+                    .map_err(|e| format!("op[{step_idx}] table_widths: {e}"))?;
                 details.push(format!("table_widths t{table} ({} cols)", widths.len()));
             }
             BatchOp::TableProps {
@@ -2661,11 +3538,9 @@ fn execute_batch_script_with_stats(
                     fit_text,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
-                let rep =
-                    session.with_synced_package(&mut pkg, step_idx, "table_props", |pkg| {
-                        apply_table_props(pkg, table, &spec)
-                            .map_err(|e| format!("op[{step_idx}] table_props: {e}"))
-                    })?;
+                let rep = session
+                    .apply_table_props(&pkg, table, &spec)
+                    .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
                 details.push(format!(
                     "table_props t{table} ({} updates)",
                     rep.replacements
@@ -3928,5 +4803,470 @@ mod tests {
         assert_eq!(idx.paragraphs[3].final_text, "After table one updated");
         assert_eq!(idx.paragraphs[4].final_text, "After table two");
         assert_eq!(idx.paragraphs[5].final_text, "After table three");
+    }
+
+    fn save_test_docx_with_rels(path: &Path, body_xml: &str) {
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<w:body>{body_xml}</w:body></w:document>"#
+                ),
+                body_xml = body_xml,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.save_atomic(
+            path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn run_ops_stepwise(src: &Path, out: &Path, ops: &[serde_json::Value]) {
+        std::fs::copy(src, out).unwrap();
+        for op_val in ops {
+            let single_script: BatchScript = serde_json::from_value(serde_json::json!({
+                "track_changes": false,
+                "ops": [op_val]
+            }))
+            .unwrap();
+            execute_batch_script(
+                out,
+                None,
+                single_script,
+                None,
+                "Tester",
+                None,
+                CommitOptions::default(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn normalize_xml_timestamps(xml: &str) -> String {
+        let re = regex::Regex::new(r#"(w:date|w16cex:dateUtc)="[^"]*""#).unwrap();
+        re.replace_all(xml, r#"$1="NORM""#).into_owned()
+    }
+
+    #[test]
+    fn batch_session_coalesces_expanded_workloads_into_single_parse_and_flush() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_batch_coalesce_expanded_50");
+        let dir = _dir_guard.path();
+        let src = dir.join("fixture.docx");
+
+        let mut body = String::new();
+        for i in 0..100 {
+            body.push_str(&format!(
+                r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Paragraph {i:03} alpha target</w:t></w:r></w:p>"#
+            ));
+        }
+        for t in 0..4 {
+            body.push_str(&format!(
+                concat!(
+                    r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>"#,
+                    r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+                    r#"<w:tr><w:tc><w:p><w:r><w:t>T{t}H0</w:t></w:r></w:p></w:tc>"#,
+                    r#"<w:tc><w:p><w:r><w:t>T{t}H1</w:t></w:r></w:p></w:tc></w:tr>"#,
+                    r#"<w:tr><w:tc><w:p><w:r><w:t>T{t}R1C0</w:t></w:r></w:p></w:tc>"#,
+                    r#"<w:tc><w:p><w:r><w:t>T{t}R1C1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
+                ),
+                t = t
+            ));
+        }
+        save_test_docx_with_rels(&src, &body);
+
+        // 1. 50 disjoint comments_add -> 1 parse, 1 flush, 1 pkg write.
+        let comments_ops: Vec<serde_json::Value> = (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "op": "comments_add",
+                    "para": format!("p{}", i * 2),
+                    "target_text": "alpha",
+                    "text": format!("Review note {i}")
+                })
+            })
+            .collect();
+        let out_comments = dir.join("out_comments.docx");
+        let (rep, stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_comments),
+            serde_json::from_value(serde_json::json!({"ops": comments_ops})).unwrap(),
+            None,
+            "Reviewer",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 50);
+        assert_eq!(stats.parse_count, 1, "50x comments_add parse_count");
+        assert_eq!(stats.flush_count, 1, "50x comments_add flush_count");
+        assert_eq!(stats.pkg_write_count, 1, "50x comments_add pkg_write_count");
+        let c_pkg = DocxPackage::open(&out_comments).unwrap();
+        let c_xml = c_pkg.read_part_string("word/comments.xml").unwrap();
+        assert_eq!(c_xml.matches("<w:comment ").count(), 50);
+
+        // 2. 25 replace_text interleaved with 25 comments_add on disjoint paragraphs.
+        let mut mixed_rc_ops = Vec::with_capacity(50);
+        for i in 0..25 {
+            mixed_rc_ops.push(serde_json::json!({
+                "op": "replace_text",
+                "para": format!("p{}", i * 2),
+                "old": "alpha",
+                "new": "beta"
+            }));
+            mixed_rc_ops.push(serde_json::json!({
+                "op": "comments_add",
+                "para": format!("p{}", i * 2 + 1),
+                "text": format!("Comment {i}")
+            }));
+        }
+        let out_rc = dir.join("out_rc.docx");
+        let (rep, stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_rc),
+            serde_json::from_value(serde_json::json!({"ops": mixed_rc_ops})).unwrap(),
+            None,
+            "Reviewer",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 50);
+        assert_eq!(
+            stats.parse_count, 1,
+            "25x replace + 25x comments parse_count"
+        );
+        assert_eq!(
+            stats.flush_count, 1,
+            "25x replace + 25x comments flush_count"
+        );
+        assert_eq!(
+            stats.pkg_write_count, 1,
+            "25x replace + 25x comments pkg_write_count"
+        );
+
+        // 3. 50 disjoint untracked delete_para (descending indices to keep logical targets clear).
+        let delete_ops: Vec<serde_json::Value> = (0..50)
+            .rev()
+            .map(|i| {
+                serde_json::json!({
+                    "op": "delete_para",
+                    "para": format!("p{}", i * 2)
+                })
+            })
+            .collect();
+        let out_del = dir.join("out_del.docx");
+        let (rep, stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_del),
+            serde_json::from_value(serde_json::json!({"ops": delete_ops})).unwrap(),
+            None,
+            "Reviewer",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 50);
+        assert_eq!(stats.parse_count, 1, "50x delete_para parse_count");
+        assert_eq!(stats.flush_count, 1, "50x delete_para flush_count");
+        assert_eq!(stats.pkg_write_count, 1, "50x delete_para pkg_write_count");
+        let del_doc = DocxPackage::open(&out_del)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        let del_idx = DocumentIndex::parse(&del_doc).unwrap();
+        assert_eq!(del_idx.paragraphs.len(), 50 + 16);
+
+        // 4. 50 disjoint insert_after (descending indices).
+        let insert_ops: Vec<serde_json::Value> = (0..50)
+            .rev()
+            .map(|i| {
+                serde_json::json!({
+                    "op": "insert_after",
+                    "para": format!("p{}", i * 2),
+                    "text": format!("Inserted {i}")
+                })
+            })
+            .collect();
+        let out_ins = dir.join("out_ins.docx");
+        let (rep, stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_ins),
+            serde_json::from_value(serde_json::json!({"ops": insert_ops})).unwrap(),
+            None,
+            "Reviewer",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 50);
+        assert_eq!(stats.parse_count, 1, "50x insert_after parse_count");
+        assert_eq!(stats.flush_count, 1, "50x insert_after flush_count");
+        assert_eq!(stats.pkg_write_count, 1, "50x insert_after pkg_write_count");
+        let ins_doc = DocxPackage::open(&out_ins)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        let ins_idx = DocumentIndex::parse(&ins_doc).unwrap();
+        assert_eq!(ins_idx.paragraphs.len(), 150 + 16);
+
+        // 5. Mixed link_add + footnote_add (footnote & endnote) + format_clear + table_style
+        //    + table_widths + table_props + table_append_row on disjoint targets.
+        let mixed_all_ops = serde_json::json!([
+            {"op": "link_add", "para": "p0", "target_text": "alpha", "url": "https://example.org/a"},
+            {"op": "link_add", "para": "p1", "target_text": "alpha", "url": "https://example.org/b"},
+            {"op": "footnote_add", "para": "p2", "after": "alpha", "text": "Footnote one"},
+            {"op": "footnote_add", "para": "p3", "after": "alpha", "text": "Endnote one", "endnote": true},
+            {"op": "format_clear", "range": "p4-p6"},
+            {"op": "table_style", "table": 0, "preset": "three-line"},
+            {"op": "table_widths", "table": 1, "widths": [3000, 5000]},
+            {"op": "table_props", "table": 2, "h_align": "center", "shading": "E8EEF5"},
+            {"op": "table_append_row", "table": 3, "cells": ["New0", "New1"]}
+        ]);
+        let out_mixed = dir.join("out_mixed.docx");
+        let (rep, stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_mixed),
+            serde_json::from_value(serde_json::json!({"ops": mixed_all_ops})).unwrap(),
+            None,
+            "Reviewer",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 9);
+        assert_eq!(stats.parse_count, 1, "mixed expanded ops parse_count");
+        assert_eq!(stats.flush_count, 1, "mixed expanded ops flush_count");
+        assert_eq!(
+            stats.pkg_write_count, 1,
+            "mixed expanded ops pkg_write_count"
+        );
+    }
+
+    #[test]
+    fn batch_session_expanded_ops_match_stepwise_execution() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_batch_expanded_diff_equiv");
+        let dir = _dir_guard.path();
+        let src = dir.join("source.docx");
+        let out_coalesced = dir.join("coalesced.docx");
+        let out_stepwise = dir.join("stepwise.docx");
+
+        let body = concat!(
+            r#"<w:p><w:r><w:t>P0 alpha anchor</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P1 beta link target</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P2 gamma note target</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P3 delta endnote target</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>P4 formatted clear me</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P5 tracked delete me</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P6 untracked delete me</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P7 insert before anchor</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>P8 comment anchor</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>H0</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>R1C0</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>R1C1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>T1H0</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>T1H1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
+        save_test_docx_with_rels(&src, body);
+
+        let ops_json = serde_json::json!([
+            {"op": "comments_add", "para": "p0", "target_text": "alpha", "text": "Root comment"},
+            {"op": "comments_add", "para": "p8", "text": "Reply comment", "reply_to": "1"},
+            {"op": "link_add", "para": "p1", "target_text": "link target", "url": "https://example.org/one"},
+            {"op": "footnote_add", "para": "p2", "after": "gamma", "text": "Footnote body"},
+            {"op": "footnote_add", "para": "p3", "after": "delta", "text": "Endnote body", "endnote": true},
+            {"op": "format_clear", "range": "p4-p4"},
+            {"op": "delete_para", "para": "p5", "track": true},
+            {"op": "delete_para", "para": "p6"},
+            {"op": "insert_before", "para": "p6", "text": "Inserted before P7"},
+            {"op": "insert_after", "para": "p0", "text": "Inserted after P0"},
+            {"op": "table_style", "table": 0, "preset": "three-line"},
+            {"op": "table_widths", "table": 1, "widths": [3500, 4500]},
+            {"op": "table_props", "table": 1, "h_align": "center", "shading": "E8EEF5"},
+            {"op": "table_append_row", "table": 0, "cells": ["R2C0", "R2C1"]},
+            {"op": "replace_text", "anchor": "Inserted before P7", "old": "before", "new": "right before"}
+        ]);
+        let ops_arr = ops_json.as_array().unwrap();
+
+        let coalesced_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": ops_json
+        }))
+        .unwrap();
+        let (summary, _stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_coalesced),
+            coalesced_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.ops_executed, ops_arr.len());
+
+        run_ops_stepwise(&src, &out_stepwise, ops_arr);
+
+        let pkg_c = DocxPackage::open(&out_coalesced).unwrap();
+        let pkg_s = DocxPackage::open(&out_stepwise).unwrap();
+        for part in [
+            "word/document.xml",
+            "word/comments.xml",
+            "word/commentsExtended.xml",
+            "word/commentsIds.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+            "word/_rels/document.xml.rels",
+            "[Content_Types].xml",
+        ] {
+            let xml_c = pkg_c.read_part_string(part).unwrap();
+            let xml_s = pkg_s.read_part_string(part).unwrap();
+            assert_eq!(
+                normalize_xml_timestamps(&xml_c),
+                normalize_xml_timestamps(&xml_s),
+                "part {part} must be byte-identical between coalesced and stepwise execution"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_session_conflict_flushes_match_stepwise_execution() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_conflict_flushes");
+        let dir = _dir_guard.path();
+        let src = dir.join("source.docx");
+        let out_coalesced = dir.join("coalesced.docx");
+        let out_stepwise = dir.join("stepwise.docx");
+
+        let body = concat!(
+            r#"<w:p><w:r><w:t>First paragraph</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Second paragraph</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Third paragraph</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc>"#,
+            r#"<w:p><w:r><w:t>Cell para 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Cell para 2</w:t></w:r></w:p>"#,
+            r#"</w:tc></w:tr></w:tbl>"#,
+        );
+        save_test_docx_with_rels(&src, body);
+
+        // Exercises:
+        // - editing a newly inserted paragraph (PendingInserted flush)
+        // - adding two comments to the same paragraph (dirty para conflict flush)
+        // - inserting twice at the same anchor (duplicate zero-length insert offset flush)
+        // - colliding boundary: insert_after p3 + insert_before p4 (same byte offset flush)
+        // - comments_add followed by comments_resolve (comment sidecar flush)
+        // - deleting one of two paragraphs in a table cell
+        let ops_json = serde_json::json!([
+            {"op": "insert_after", "para": "p0", "text": "Fresh para"},
+            {"op": "replace_text", "para": "p1", "old": "Fresh", "new": "Edited"},
+            {"op": "comments_add", "para": "p0", "text": "First comment on p0"},
+            {"op": "comments_add", "para": "p0", "text": "Second comment on p0"},
+            {"op": "comments_resolve", "id": "1"},
+            {"op": "insert_after", "para": "p2", "text": "After p2 A"},
+            {"op": "insert_after", "para": "p2", "text": "After p2 B"},
+            {"op": "insert_after", "para": "p4", "text": "Boundary A"},
+            {"op": "insert_before", "para": "p6", "text": "Boundary B"},
+            {"op": "delete_para", "anchor": "Cell para 2"}
+        ]);
+        let ops_arr = ops_json.as_array().unwrap();
+
+        let coalesced_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": ops_json
+        }))
+        .unwrap();
+        let (summary, _stats) = execute_batch_script_with_stats(
+            &src,
+            Some(&out_coalesced),
+            coalesced_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.ops_executed, ops_arr.len());
+
+        run_ops_stepwise(&src, &out_stepwise, ops_arr);
+
+        let pkg_c = DocxPackage::open(&out_coalesced).unwrap();
+        let pkg_s = DocxPackage::open(&out_stepwise).unwrap();
+        for part in [
+            "word/document.xml",
+            "word/comments.xml",
+            "word/commentsExtended.xml",
+            "word/commentsIds.xml",
+        ] {
+            let xml_c = pkg_c.read_part_string(part).unwrap();
+            let xml_s = pkg_s.read_part_string(part).unwrap();
+            assert_eq!(
+                normalize_xml_timestamps(&xml_c),
+                normalize_xml_timestamps(&xml_s),
+                "conflict-flush part {part} must match stepwise execution"
+            );
+        }
+
+        // Deleting both paragraphs in the same table cell in one batch must flush and
+        // enforce sole-cell-paragraph protection on the second delete.
+        let sole_cell_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {"op": "delete_para", "para": "p3"},
+                {"op": "delete_para", "para": "p3"}
+            ]
+        }))
+        .unwrap();
+        let err = execute_batch_script(
+            &src,
+            Some(&dir.join("sole_cell_fail.docx")),
+            sole_cell_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("cell")
+                || err.to_ascii_lowercase().contains("sole")
+                || err.to_ascii_lowercase().contains("last"),
+            "expected sole-cell-paragraph rejection, got: {err}"
+        );
     }
 }

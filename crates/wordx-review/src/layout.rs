@@ -487,15 +487,25 @@ pub fn section_usable_width_twips_at_offset(doc_xml: &str, byte_offset: usize) -
 }
 
 /// Computes usable section content width (`page_w - margin_left - margin_right - gutter`)
+/// in twips for the section containing `table_idx` using a pre-parsed [`DocumentIndex`].
+pub fn section_usable_width_twips_for_table_with_index(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+) -> u32 {
+    let Some(tbl) = index.tables.get(table_idx) else {
+        return DEFAULT_USABLE_WIDTH_TWIPS;
+    };
+    section_usable_width_twips_at_offset(doc_xml, tbl.span.start)
+}
+
+/// Computes usable section content width (`page_w - margin_left - margin_right - gutter`)
 /// in twips for the section containing `table_idx`.
 pub fn section_usable_width_twips_for_table(doc_xml: &str, table_idx: usize) -> u32 {
     let Ok(index) = DocumentIndex::parse(doc_xml) else {
         return DEFAULT_USABLE_WIDTH_TWIPS;
     };
-    let Some(tbl) = index.tables.get(table_idx) else {
-        return DEFAULT_USABLE_WIDTH_TWIPS;
-    };
-    section_usable_width_twips_at_offset(doc_xml, tbl.span.start)
+    section_usable_width_twips_for_table_with_index(doc_xml, &index, table_idx)
 }
 
 /// Break kind supported by `insert_section_break` and `wordx format break`.

@@ -187,14 +187,6 @@ pub fn cmd_table_link(
     cmd_entity_xref_link::<TableXrefEntity>(input, opts, commit)
 }
 
-pub fn apply_table_style(
-    pkg: &mut DocxPackage,
-    table_idx: usize,
-    preset: &str,
-) -> Result<EditReport, String> {
-    apply_table_style_with_opts(pkg, table_idx, preset, true, true)
-}
-
 pub fn apply_table_style_with_opts(
     pkg: &mut DocxPackage,
     table_idx: usize,

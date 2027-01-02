@@ -56,6 +56,17 @@ pub struct AddHyperlinkResult {
     pub updated_rels_xml: String,
 }
 
+/// Output returned by [`add_hyperlink_into_patches`] containing the updated `.rels` XML
+/// while document hyperlink patches are appended into a caller-supplied [`PatchSet`].
+#[derive(Debug, Clone)]
+pub struct AddHyperlinkPatchResult {
+    pub r_id: String,
+    pub url: String,
+    pub para_idx: usize,
+    pub target_text: String,
+    pub updated_rels_xml: String,
+}
+
 /// Options for atomically updating an existing external hyperlink's target URL in `.rels`
 /// and (when requested or auto-matched) its visible display text in the owner part XML.
 #[derive(Debug, Clone)]
@@ -290,15 +301,20 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
     Ok(items)
 }
 
-/// Inserts an external `<Relationship TargetMode="External">` into `rels_xml` and wraps
-/// `target_text` in `<w:hyperlink r:id="...">` with `Hyperlink` character style via `PatchSet`.
-pub fn add_hyperlink(
+/// Appends hyperlink patches into `patches` without reparsing `doc_xml`, returning
+/// the updated `.rels` XML and allocated relationship ID.
+#[allow(clippy::too_many_arguments)]
+pub fn add_hyperlink_into_patches(
     doc_xml: &str,
+    index: &DocumentIndex,
     rels_xml: &str,
     selector: &ParaSelector,
     target_text: &str,
     url: &str,
-) -> Result<AddHyperlinkResult, ReviewError> {
+    patches: &mut PatchSet,
+    next_rel_id: Option<&mut usize>,
+    next_rev_id: &mut u64,
+) -> Result<AddHyperlinkPatchResult, ReviewError> {
     if target_text.is_empty() {
         return Err(ReviewError::Edit("target_text cannot be empty".into()));
     }
@@ -307,8 +323,7 @@ pub fn add_hyperlink(
     }
     validate_external_hyperlink_url(url)?;
 
-    let index = DocumentIndex::parse(doc_xml)?;
-    let para = resolve_paragraph(&index, selector)?;
+    let para = resolve_paragraph(index, selector)?;
     let existing_links = collect_hyperlink_spans(doc_xml, para.span)?;
 
     let clusters = extract_editable_clusters_with_context(
@@ -366,7 +381,8 @@ pub fn add_hyperlink(
         }
     })?;
 
-    let (updated_rels_xml, r_id) = append_external_hyperlink_rel(rels_xml, url)?;
+    let (updated_rels_xml, r_id) =
+        append_external_hyperlink_rel_with_id(rels_xml, url, next_rel_id)?;
 
     let mid = &cluster.combined_text[m_start..m_end];
     let lead_xml = crate::track::emit_cluster_slice(
@@ -393,9 +409,11 @@ pub fn add_hyperlink(
     );
 
     let (span, rebuilt) = if let Some(ref ins) = cluster.ins_wrapper {
-        let mut fallback_next_id = None;
-        let mut alloc_id =
-            || crate::track::alloc_rev_id_or_seed(None, &mut fallback_next_id, doc_xml, "");
+        let mut alloc_id = || {
+            let id = *next_rev_id;
+            *next_rev_id = next_rev_id.saturating_add(1);
+            id
+        };
         let at_ins_start = lead_xml.is_empty()
             && cluster.runs[first_idx].run_span.start == ins.ins_span.start + ins.open_tag.len();
         let inner_ins_open = if at_ins_start {
@@ -431,17 +449,57 @@ pub fn add_hyperlink(
         (span, rebuilt)
     };
 
-    let mut doc_patches = PatchSet::new();
-    doc_patches.replace(span, rebuilt);
-    let updated_doc_xml = doc_patches.apply(doc_xml)?;
+    patches.replace(span, rebuilt);
 
-    Ok(AddHyperlinkResult {
+    Ok(AddHyperlinkPatchResult {
         r_id,
         url: url.to_string(),
         para_idx: para.index,
         target_text: mid.to_string(),
-        updated_doc_xml,
         updated_rels_xml,
+    })
+}
+
+/// Inserts an external `<Relationship TargetMode="External">` into `rels_xml` and wraps
+/// `target_text` in `<w:hyperlink r:id="...">` with `Hyperlink` character style via `PatchSet`.
+pub fn add_hyperlink(
+    doc_xml: &str,
+    rels_xml: &str,
+    selector: &ParaSelector,
+    target_text: &str,
+    url: &str,
+) -> Result<AddHyperlinkResult, ReviewError> {
+    if target_text.is_empty() {
+        return Err(ReviewError::Edit("target_text cannot be empty".into()));
+    }
+    if url.trim().is_empty() {
+        return Err(ReviewError::Edit("hyperlink URL cannot be empty".into()));
+    }
+    validate_external_hyperlink_url(url)?;
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut doc_patches = PatchSet::new();
+    let mut next_rev_id = index.revision_stats.max_id.saturating_add(1);
+    let res = add_hyperlink_into_patches(
+        doc_xml,
+        &index,
+        rels_xml,
+        selector,
+        target_text,
+        url,
+        &mut doc_patches,
+        None,
+        &mut next_rev_id,
+    )?;
+    let updated_doc_xml = doc_patches.apply(doc_xml)?;
+
+    Ok(AddHyperlinkResult {
+        r_id: res.r_id,
+        url: res.url,
+        para_idx: res.para_idx,
+        target_text: res.target_text,
+        updated_doc_xml,
+        updated_rels_xml: res.updated_rels_xml,
     })
 }
 
@@ -1252,21 +1310,11 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
     Ok(map)
 }
 
-fn append_external_hyperlink_rel(
-    rels_xml: &str,
-    url: &str,
-) -> Result<(String, String), ReviewError> {
+/// Scans a `.rels` XML payload and returns the highest numeric `rIdN` value present (or 0).
+pub fn max_rel_id_in_rels(rels_xml: &str) -> Result<usize, ReviewError> {
     if rels_xml.trim().is_empty() {
-        let r_id = "rId1".to_string();
-        let created = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{r_id}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/></Relationships>"#,
-            escape_xml_attr(url)
-        );
-        verify_well_formed_xml(&created)?;
-        return Ok((created, r_id));
+        return Ok(0);
     }
-
     let mut reader = Reader::from_str(rels_xml);
     reader.config_mut().trim_text(false);
     let mut max_id = 0usize;
@@ -1290,8 +1338,43 @@ fn append_external_hyperlink_rel(
             _ => {}
         }
     }
+    Ok(max_id)
+}
 
-    let r_id = format!("rId{}", max_id + 1);
+fn append_external_hyperlink_rel_with_id(
+    rels_xml: &str,
+    url: &str,
+    next_rel_id: Option<&mut usize>,
+) -> Result<(String, String), ReviewError> {
+    if rels_xml.trim().is_empty() {
+        let num = match next_rel_id {
+            Some(counter) => {
+                let id = (*counter).max(1);
+                *counter = id + 1;
+                id
+            }
+            None => 1,
+        };
+        let r_id = format!("rId{num}");
+        let created = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{r_id}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/></Relationships>"#,
+            escape_xml_attr(url)
+        );
+        verify_well_formed_xml(&created)?;
+        return Ok((created, r_id));
+    }
+
+    let next_num = match next_rel_id {
+        Some(counter) => {
+            let id = (*counter).max(1);
+            *counter = id + 1;
+            id
+        }
+        None => max_rel_id_in_rels(rels_xml)? + 1,
+    };
+
+    let r_id = format!("rId{next_num}");
     let tag = format!(
         r#"<Relationship Id="{r_id}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/>"#,
         escape_xml_attr(url)

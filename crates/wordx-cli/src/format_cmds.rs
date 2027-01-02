@@ -2066,25 +2066,6 @@ pub fn cmd_format_style_set_with_opts(
     Ok(())
 }
 
-pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let (s, e) = parse_range(Some(range), idx.paragraphs.len())?;
-    if s >= idx.paragraphs.len() {
-        return Err(format!(
-            "range_start p{s} out of range (0..{})",
-            idx.paragraphs.len()
-        ));
-    }
-    let indices: Vec<usize> = (s..e).collect();
-    let updated =
-        clear_direct_formatting_for_indices(&doc_xml, &idx, &indices).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    Ok(indices.len())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_clear_with_scope(
     input: &Path,
