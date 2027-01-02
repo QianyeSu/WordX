@@ -15,12 +15,14 @@ use wordx_cite::{
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::scaffold::{
-    NewDocCoreMetadata, NewDocExtOptions, build_scaffold_bytes_with_ext_opts,
+    NewDocCoreMetadata, NewDocExtOptions, apply_core_metadata_to_pkg,
+    build_scaffold_bytes_with_ext_opts,
 };
 use wordx_pkg::{
     DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset,
     RestoreBackupReport, SaveOptions, SaveReport, create_new_docx, decode_xml_bytes_to_string,
-    instantiate_from_dotx, resolve_rel_target_checked, restore_session_backup, sha256_file_hex,
+    instantiate_from_dotx, prepare_package_from_dotx, resolve_rel_target_checked,
+    restore_session_backup, sha256_file_hex,
 };
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
@@ -6596,6 +6598,90 @@ pub fn apply_new_from_dotx(
     })
 }
 
+fn read_markdown_source(md_path: Option<&Path>, md_inline: Option<&str>) -> Result<String, String> {
+    match (md_inline, md_path) {
+        (Some(s), None) => Ok(s.to_string()),
+        (None, Some(p)) => {
+            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+            decode_xml_bytes_to_string(&p.display().to_string(), bytes).map_err(|e| e.to_string())
+        }
+        _ => Err("specify exactly one Markdown source (from_md path or inline md)".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_new_from_dotx_and_md(
+    dest: &Path,
+    dotx_path: &Path,
+    md_path: Option<&Path>,
+    md_inline: Option<&str>,
+    clear_body: bool,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+) -> Result<NewCliReport, String> {
+    if dest.exists() && !force {
+        return Err(format!(
+            "destination '{}' already exists (pass --force to overwrite)",
+            dest.display()
+        ));
+    }
+    let md_content = read_markdown_source(md_path, md_inline)?;
+    let mut prepared =
+        prepare_package_from_dotx(dotx_path, clear_body).map_err(|e| e.to_string())?;
+
+    let md_rep = {
+        let mut store = PkgStore(&mut prepared.package);
+        append_markdown_to_pkg_ext(
+            &mut store,
+            &md_content,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions {
+                    after: None,
+                    track_changes: false,
+                    author: author.unwrap_or("wordx").to_string(),
+                    date_iso: None,
+                },
+                no_trailing_empty_para: clear_body,
+                apply_frontmatter_to_core: true,
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    apply_core_metadata_to_pkg(
+        &mut prepared.package,
+        &NewDocCoreMetadata {
+            title: title.map(str::to_string),
+            creator: author.map(str::to_string),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let save_rep = commit_package(
+        &mut prepared.package,
+        dest,
+        dest,
+        false,
+        CommitOptions {
+            session_backup: false,
+            ..Default::default()
+        },
+    )?
+    .ok_or_else(|| "unexpected dry-run result while writing new .docx".to_string())?;
+
+    Ok(NewCliReport {
+        path: save_rep.destination.display().to_string(),
+        preset: "dotx".to_string(),
+        paper: prepared.paper,
+        bytes_written: save_rep.bytes_written,
+        sha256_before: save_rep.sha256_before,
+        sha256_after: save_rep.sha256_after,
+        markdown: Some(md_rep),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_new_from_md(
     dest: &Path,
@@ -6613,15 +6699,7 @@ pub fn apply_new_from_md(
             dest.display()
         ));
     }
-    let md_content = match (md_inline, md_path) {
-        (Some(s), None) => s.to_string(),
-        (None, Some(p)) => {
-            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
-            decode_xml_bytes_to_string(&p.display().to_string(), bytes)
-                .map_err(|e| e.to_string())?
-        }
-        _ => return Err("specify exactly one Markdown source (from_md path or inline md)".into()),
-    };
+    let md_content = read_markdown_source(md_path, md_inline)?;
 
     let preset = NewDocPreset::parse(preset_raw).map_err(|e| e.to_string())?;
     let paper = PaperPreset::parse(paper_raw).map_err(|e| e.to_string())?;
@@ -6698,13 +6776,21 @@ pub fn cmd_new_full(
     force: bool,
     json_out: bool,
 ) -> Result<(), String> {
-    if from_dotx.is_some() && from_md.is_some() {
-        return Err("cannot specify both --from-dotx and --from-md".to_string());
-    }
-    let rep = if let Some(dotx_path) = from_dotx {
-        apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
-    } else if let Some(md_path) = from_md {
-        apply_new_from_md(
+    let rep = match (from_dotx, from_md) {
+        (Some(dotx_path), Some(md_path)) => apply_new_from_dotx_and_md(
+            file,
+            dotx_path,
+            Some(md_path),
+            None,
+            clear_body,
+            title,
+            author,
+            force,
+        )?,
+        (Some(dotx_path), None) => {
+            apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
+        }
+        (None, Some(md_path)) => apply_new_from_md(
             file,
             Some(md_path),
             None,
@@ -6713,9 +6799,8 @@ pub fn cmd_new_full(
             title,
             author,
             force,
-        )?
-    } else {
-        apply_new(file, preset_raw, paper_raw, title, author, force)?
+        )?,
+        (None, None) => apply_new(file, preset_raw, paper_raw, title, author, force)?,
     };
     if json_out {
         println!(
@@ -12489,5 +12574,199 @@ mod lint_scan_tests {
             scan_counts.inline_para_ppr_scans, 0,
             "scoped lint must not re-parse per-paragraph <w:pPr>"
         );
+    }
+
+    #[test]
+    fn new_from_dotx_and_md_clear_body_preserve_body_metadata_and_macro_guard() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_dotx_md_compose");
+        let dir = _dir_guard.path();
+        let dotx_path = dir.join("corporate.dotx");
+        let dotm_path = dir.join("corporate.dotm");
+        let vba_dotx = dir.join("corporate_vba.dotx");
+        let md_path = dir.join("report.md");
+        let out_clear = dir.join("out_clear.docx");
+        let out_keep = dir.join("out_keep.docx");
+        let out_cli = dir.join("out_cli.docx");
+        let out_blocked = dir.join("out_blocked.docx");
+
+        let base_bytes = wordx_pkg::build_scaffold_bytes(&NewDocOptions {
+            preset: NewDocPreset::Blank,
+            paper: PaperPreset::Letter,
+            title: Some("Template Default Title".to_string()),
+            author: Some("Template Default Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut tpl = DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = tpl
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
+        tpl.set_part_string("[Content_Types].xml", &ct);
+        tpl.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Corporate Header</w:t></w:r></w:p></w:hdr>"#,
+        );
+        tpl.set_part_string(
+            "word/footer1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Corporate Footer</w:t></w:r></w:p></w:ftr>"#,
+        );
+        let doc = tpl.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr",
+            "<w:p><w:r><w:t>Template Cover Page</w:t></w:r></w:p><w:sectPr",
+        );
+        tpl.set_part_string("word/document.xml", &doc);
+        tpl.save_atomic(&dotx_path, SaveOptions::default()).unwrap();
+        std::fs::copy(&dotx_path, &dotm_path).unwrap();
+
+        tpl.set_part_bytes("word/vbaProject.bin", vec![0xD0, 0xCF, 0x11, 0xE0]);
+        tpl.save_atomic(&vba_dotx, SaveOptions::default()).unwrap();
+
+        let md = concat!(
+            "---\n",
+            "title: Frontmatter Title\n",
+            "author: Frontmatter Author\n",
+            "keywords: branded, quarterly\n",
+            "---\n\n",
+            "# Executive Summary\n\n",
+            "Key metric $\\alpha = 1$ with a note[^1].\n\n",
+            "> Quoted insight.\n\n",
+            "```rust\nlet x = 42;\n```\n\n",
+            "- First item\n",
+            "- Second item\n\n",
+            "| Metric | Value |\n",
+            "| :--- | ---: |\n",
+            "| Growth | 12% |\n\n",
+            "[^1]: Footnote detail.\n",
+        );
+        std::fs::write(&md_path, md).unwrap();
+
+        // 1. clear_body = true: replaces sample body cleanly, explicit title overrides frontmatter,
+        //    omitted author falls back to frontmatter.
+        let rep_clear = apply_new_from_dotx_and_md(
+            &out_clear,
+            &dotx_path,
+            Some(&md_path),
+            None,
+            true,
+            Some("Explicit CLI Title"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep_clear.preset, "dotx");
+        assert_eq!(rep_clear.paper, "letter");
+        assert!(rep_clear.sha256_before.is_none());
+        assert!(!rep_clear.sha256_after.is_empty());
+        let md_rep = rep_clear.markdown.as_ref().unwrap();
+        assert!(md_rep.base.paragraphs_inserted >= 4);
+        assert_eq!(md_rep.base.tables_inserted, 1);
+        assert_eq!(md_rep.footnotes_inserted, 1);
+
+        let pkg_clear = DocxPackage::open(&out_clear).unwrap();
+        assert!(pkg_clear.has_part("word/header1.xml"));
+        assert!(pkg_clear.has_part("word/footer1.xml"));
+        let clear_doc = pkg_clear.read_part_string("word/document.xml").unwrap();
+        assert!(!clear_doc.contains("Template Cover Page"));
+        assert!(clear_doc.contains("Executive Summary"));
+        let clear_idx = DocumentIndex::parse(&clear_doc).unwrap();
+        assert_eq!(
+            clear_idx.paragraphs.first().unwrap().plain_text.trim(),
+            "Executive Summary"
+        );
+        assert!(
+            !clear_idx
+                .paragraphs
+                .last()
+                .unwrap()
+                .plain_text
+                .trim()
+                .is_empty()
+        );
+        let clear_core = pkg_clear.read_part_string("docProps/core.xml").unwrap();
+        assert!(clear_core.contains("<dc:title>Explicit CLI Title</dc:title>"));
+        assert!(clear_core.contains("<dc:creator>Frontmatter Author</dc:creator>"));
+        assert!(clear_core.contains("<cp:keywords>branded, quarterly</cp:keywords>"));
+        let val_clear = build_validate_report(&out_clear).unwrap();
+        assert!(val_clear.ok, "clear_body dotx+md invalid: {val_clear:?}");
+
+        // 2. clear_body = false: preserves cover page and appends Markdown before <w:sectPr>.
+        std::fs::copy(&out_clear, &out_keep).unwrap();
+        let rep_keep = apply_new_from_dotx_and_md(
+            &out_keep,
+            &dotx_path,
+            None,
+            Some("# Appended Section\n\nBody text after cover.\n"),
+            false,
+            None,
+            Some("Explicit Author"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_keep.sha256_before.as_deref(),
+            Some(rep_clear.sha256_after.as_str())
+        );
+        assert_ne!(rep_keep.sha256_after, rep_clear.sha256_after);
+        let pkg_keep = DocxPackage::open(&out_keep).unwrap();
+        let keep_doc = pkg_keep.read_part_string("word/document.xml").unwrap();
+        let cover_pos = keep_doc.find("Template Cover Page").unwrap();
+        let appended_pos = keep_doc.find("Appended Section").unwrap();
+        let sect_pos = keep_doc.find("<w:sectPr").unwrap();
+        assert!(cover_pos < appended_pos && appended_pos < sect_pos);
+        let keep_core = pkg_keep.read_part_string("docProps/core.xml").unwrap();
+        assert!(keep_core.contains("<dc:title>Template Default Title</dc:title>"));
+        assert!(keep_core.contains("<dc:creator>Explicit Author</dc:creator>"));
+        let val_keep = build_validate_report(&out_keep).unwrap();
+        assert!(val_keep.ok, "keep_body dotx+md invalid: {val_keep:?}");
+
+        // 3. cmd_new_full dispatches combined --from-dotx + --from-md without mutual-exclusion error.
+        cmd_new_full(
+            &out_cli,
+            "blank",
+            Some(&dotx_path),
+            Some(&md_path),
+            true,
+            "a4",
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(build_validate_report(&out_cli).unwrap().ok);
+
+        // 4. Macro-enabled .dotm and VBA-containing .dotx still fail and write no output file.
+        assert!(
+            apply_new_from_dotx_and_md(
+                &out_blocked,
+                &dotm_path,
+                Some(&md_path),
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(!out_blocked.exists());
+        assert!(
+            apply_new_from_dotx_and_md(
+                &out_blocked,
+                &vba_dotx,
+                Some(&md_path),
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(!out_blocked.exists());
     }
 }

@@ -19,7 +19,8 @@ pub use atomic::{
 };
 pub use scaffold::{
     DotxInstantiateOpts, NewDocOptions, NewDocPreset, NewDocReport, PaperPreset,
-    build_scaffold_bytes, create_new_docx, instantiate_from_dotx,
+    PreparedDotxPackage, build_scaffold_bytes, create_new_docx, instantiate_from_dotx,
+    prepare_package_from_dotx,
 };
 
 /// Streams any [`std::io::Read`] source through a fixed 64 KiB stack buffer to compute
