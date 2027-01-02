@@ -101,13 +101,56 @@ fn post_elements_after(local_name: &str) -> &'static [&'static str] {
     }
 }
 
-const WML_NS_URI: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+/// WordprocessingML main namespace URI (`http://schemas.openxmlformats.org/wordprocessingml/2006/main`).
+pub const WML_NS_URI: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const WORD_COMPAT_URI: &str = "http://schemas.microsoft.com/office/word";
 
-struct SettingsNs {
-    root_qname: String,
-    elem_prefix: String,
-    attr_prefix: String,
+/// Namespace metadata detected from the `<w:settings>` root element of `word/settings.xml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsNs {
+    /// Qualified name of the root element (e.g., `"w:settings"`, `"settings"`, or `"wml:settings"`).
+    pub root_qname: String,
+    /// Prefix (including trailing `':'`) for child element names, or empty for the default namespace.
+    pub elem_prefix: String,
+    /// Prefix (including trailing `':'`) for WordprocessingML attribute names, or empty if unprefixed.
+    pub attr_prefix: String,
+}
+
+/// A top-level child element match inside `<w:settings>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsElementMatch {
+    /// Full byte span of the element (`<tag .../>` or `<tag ...>...</tag>`).
+    pub span: ByteSpan,
+    /// Qualified name of the matched element (e.g., `"w:compat"`).
+    pub qname: String,
+    /// Byte offset of the closing tag (`</...>`) for paired elements, or `None` for self-closing elements.
+    pub close_tag_start: Option<usize>,
+    /// Whether the element evaluates to truthy under OOXML `CT_OnOff` rules.
+    pub truthy: bool,
+}
+
+/// Result of scanning top-level children of `<w:settings>` in `word/settings.xml` for a target element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsScan {
+    /// Namespace metadata detected from the `<w:settings>` root element, if present.
+    pub ns: Option<SettingsNs>,
+    /// Byte span of a self-closing `<w:settings .../>` root element, if the root is self-closing.
+    pub settings_empty_span: Option<ByteSpan>,
+    /// Byte offset of the `</w:settings>` closing tag, if found.
+    pub settings_close_pos: Option<usize>,
+    /// Byte offset before the first top-level child following the target element in ECMA-376
+    /// `CT_Settings` order (respecting outer `<mc:AlternateContent>` wrappers), if any.
+    pub insert_pos: Option<usize>,
+    /// All top-level occurrences of the target element found inside `<w:settings>` (outside `<mc:Fallback>`).
+    pub matches: Vec<SettingsElementMatch>,
+}
+
+impl SettingsScan {
+    /// Returns the preferred byte offset for inserting a new top-level element:
+    /// before the first subsequent `CT_Settings` child if present, otherwise before `</w:settings>`.
+    pub fn insert_offset(&self) -> Option<usize> {
+        self.insert_pos.or(self.settings_close_pos)
+    }
 }
 
 fn detect_settings_ns(e: &quick_xml::events::BytesStart<'_>) -> SettingsNs {
@@ -154,6 +197,205 @@ fn format_setting_elem(
 #[inline]
 fn is_mc_transparent(qname: &str) -> bool {
     matches!(qname, "mc:AlternateContent" | "mc:Choice")
+}
+
+/// Scans top-level children of `<w:settings>` in `settings_xml` for `target_local`.
+///
+/// Detects root namespace prefixes (`SettingsNs`), skips `<mc:Fallback>` blocks, treats
+/// `<mc:AlternateContent>` and `<mc:Choice>` transparently (recording the outer
+/// `<mc:AlternateContent>` start offset for ordered insertion), collects all top-level
+/// occurrences of `target_local`, and computes the ECMA-376 `CT_Settings` insertion offset.
+///
+/// Returns `Err(SpanError::XmlParse)` if XML parsing fails or a matched top-level
+/// `target_local` start tag is unclosed at EOF.
+pub fn scan_settings_top_level(
+    settings_xml: &str,
+    target_local: &str,
+) -> Result<SettingsScan, SpanError> {
+    let post_elements = post_elements_after(target_local);
+    let mut reader = Reader::from_str(settings_xml);
+    reader.config_mut().trim_text(false);
+    let mut in_settings = false;
+    let mut settings_ns: Option<SettingsNs> = None;
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut mc_depth = 0usize;
+    let mut outer_ac_start: Option<usize> = None;
+    let mut insert_pos: Option<usize> = None;
+    let mut settings_close_pos: Option<usize> = None;
+    let mut settings_empty_span: Option<ByteSpan> = None;
+    let mut existing_start: Option<(usize, usize, String, bool)> = None;
+    let mut matches: Vec<SettingsElementMatch> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    in_settings = true;
+                    settings_ns = Some(detect_settings_ns(e));
+                    depth = 0;
+                    continue;
+                }
+                if !in_settings {
+                    continue;
+                }
+                if is_mc_transparent(qname) {
+                    if depth == 0 && mc_depth == 0 && qname == "mc:AlternateContent" {
+                        outer_ac_start = Some(ev_start);
+                    }
+                    mc_depth += 1;
+                    continue;
+                }
+                if depth == 0 {
+                    let local = e.local_name();
+                    if local.as_ref() == target_local && existing_start.is_none() {
+                        existing_start =
+                            Some((ev_start, depth, qname.to_string(), is_ct_on_off_truthy(e)));
+                    } else if insert_pos.is_none() && post_elements.contains(&local.as_ref()) {
+                        insert_pos = Some(outer_ac_start.unwrap_or(ev_start));
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if !in_settings && e.local_name().as_ref() == "settings" {
+                    settings_ns = Some(detect_settings_ns(e));
+                    settings_empty_span = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                    break;
+                }
+                if !in_settings || is_mc_transparent(qname) {
+                    continue;
+                }
+                if depth == 0 {
+                    let local = e.local_name();
+                    if local.as_ref() == target_local {
+                        matches.push(SettingsElementMatch {
+                            span: ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            qname: qname.to_string(),
+                            close_tag_start: None,
+                            truthy: is_ct_on_off_truthy(e),
+                        });
+                    } else if insert_pos.is_none() && post_elements.contains(&local.as_ref()) {
+                        insert_pos = Some(outer_ac_start.unwrap_or(ev_start));
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 || !in_settings {
+                    continue;
+                }
+                if is_mc_transparent(qname) {
+                    mc_depth = mc_depth.saturating_sub(1);
+                    if mc_depth == 0 {
+                        outer_ac_start = None;
+                    }
+                    continue;
+                }
+                if depth == 0 && e.local_name().as_ref() == "settings" {
+                    settings_close_pos = Some(ev_start);
+                    break;
+                }
+                depth = depth.saturating_sub(1);
+                if let Some((start, open_depth, elem_qname, truthy)) = existing_start.take() {
+                    if depth == open_depth && e.local_name().as_ref() == target_local {
+                        matches.push(SettingsElementMatch {
+                            span: ByteSpan { start, end: ev_end },
+                            qname: elem_qname,
+                            close_tag_start: Some(ev_start),
+                            truthy,
+                        });
+                    } else {
+                        existing_start = Some((start, open_depth, elem_qname, truthy));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((start, _, _, _)) = existing_start {
+        return Err(SpanError::XmlParse {
+            offset: start,
+            detail: format!("unclosed <w:{target_local}> element"),
+        });
+    }
+
+    Ok(SettingsScan {
+        ns: settings_ns,
+        settings_empty_span,
+        settings_close_pos,
+        insert_pos,
+        matches,
+    })
+}
+
+fn expand_self_closing_element(
+    xml: &str,
+    span: ByteSpan,
+    qname: &str,
+    inner_xml: &str,
+    label: &str,
+) -> Result<String, SpanError> {
+    let tag = span.slice(xml);
+    let open_prefix = tag
+        .strip_suffix("/>")
+        .ok_or_else(|| SpanError::XmlParse {
+            offset: span.start,
+            detail: format!("malformed self-closing <w:{label}/> element"),
+        })?
+        .trim_end();
+    Ok(format!("{open_prefix}>{inner_xml}</{qname}>"))
+}
+
+/// Expands a self-closing `<w:settings .../>` root element into a paired open/close element
+/// wrapping `inner_xml`.
+pub fn expand_self_closing_settings_root(
+    settings_xml: &str,
+    empty_root_span: ByteSpan,
+    ns: &SettingsNs,
+    inner_xml: &str,
+) -> Result<String, SpanError> {
+    expand_self_closing_element(
+        settings_xml,
+        empty_root_span,
+        &ns.root_qname,
+        inner_xml,
+        "settings",
+    )
 }
 
 /// Parses `<w:compatSetting w:name="compatibilityMode" w:val="..."/>` from `word/settings.xml`.
@@ -284,29 +526,93 @@ pub fn upgrade_compatibility_mode_in_settings(
         return Ok((xml.to_string(), previous_mode, false));
     }
 
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut in_settings = false;
-    let mut settings_ns: Option<SettingsNs> = None;
-    let mut depth = 0usize;
-    let mut fallback_depth = 0usize;
-    let mut mc_depth = 0usize;
-    let mut outer_ac_start: Option<usize> = None;
+    let scan = scan_settings_top_level(xml, "compat")?;
+    let Some(ns) = scan.ns.as_ref() else {
+        return Err(SpanError::XmlParse {
+            offset: 0,
+            detail: "missing <w:settings> root element in word/settings.xml".to_string(),
+        });
+    };
+
+    let ep = &ns.elem_prefix;
+    let ap = &ns.attr_prefix;
+    let compat_setting_xml = format!(
+        r#"<{ep}compatSetting {ap}name="compatibilityMode" {ap}uri="{WORD_COMPAT_URI}" {ap}val="{target_mode}"/>"#
+    );
 
     let mut compat_setting_span: Option<ByteSpan> = None;
-    let mut compat_setting_start: Option<(usize, usize)> = None;
-    let mut compat_empty_span: Option<(ByteSpan, String)> = None;
     let mut compat_close_pos: Option<usize> = None;
-    let mut in_compat = false;
-    let mut compat_depth = 0usize;
-    let mut insert_compat_pos: Option<usize> = None;
-    let mut settings_empty_span: Option<ByteSpan> = None;
-    let post_compat = post_elements_after("compat");
+    let mut compat_empty: Option<&SettingsElementMatch> = None;
+    for m in &scan.matches {
+        if let Some(close_pos) = m.close_tag_start {
+            if compat_close_pos.is_none() {
+                compat_close_pos = Some(close_pos);
+            }
+            if compat_setting_span.is_none() {
+                compat_setting_span = find_compat_mode_setting_in_compat(xml, m.span)?;
+            }
+        } else if compat_empty.is_none() {
+            compat_empty = Some(m);
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(span) = compat_setting_span {
+        let patched_tag =
+            patch_compat_setting_tag(&xml[span.start..span.end], target_mode, &ns.attr_prefix)?;
+        patches.replace(span, patched_tag);
+    } else if let Some(pos) = compat_close_pos {
+        patches.insert_at(pos, compat_setting_xml);
+    } else if let Some(empty_compat) = compat_empty {
+        let expanded = expand_self_closing_element(
+            xml,
+            empty_compat.span,
+            &empty_compat.qname,
+            &compat_setting_xml,
+            "compat",
+        )?;
+        patches.replace(empty_compat.span, expanded);
+    } else if let Some(span) = scan.settings_empty_span {
+        let expanded = expand_self_closing_settings_root(
+            xml,
+            span,
+            ns,
+            &format!("<{ep}compat>{compat_setting_xml}</{ep}compat>"),
+        )?;
+        patches.replace(span, expanded);
+    } else if let Some(pos) = scan.insert_offset() {
+        patches.insert_at(
+            pos,
+            format!("<{ep}compat>{compat_setting_xml}</{ep}compat>"),
+        );
+    } else {
+        return Err(SpanError::XmlParse {
+            offset: 0,
+            detail: "missing </w:settings> closing tag in word/settings.xml".to_string(),
+        });
+    }
+
+    let updated = patches.apply(xml)?;
+    crate::verify_well_formed_xml(&updated)?;
+    let changed = updated != xml;
+    Ok((updated, previous_mode, changed))
+}
+
+fn find_compat_mode_setting_in_compat(
+    xml: &str,
+    compat_span: ByteSpan,
+) -> Result<Option<ByteSpan>, SpanError> {
+    let compat_xml = compat_span.slice(xml);
+    let mut reader = Reader::from_str(compat_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut compat_setting_start: Option<(usize, usize)> = None;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
         let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
-            offset: ev_start,
+            offset: compat_span.start + ev_start,
             detail: e.to_string(),
         })?;
         let ev_end = reader.buffer_position() as usize;
@@ -320,86 +626,33 @@ pub fn upgrade_compatibility_mode_in_settings(
                     fallback_depth += 1;
                     continue;
                 }
-                if fallback_depth > 0 {
+                if fallback_depth > 0 || is_mc_transparent(qname) {
                     continue;
                 }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    in_settings = true;
-                    settings_ns = Some(detect_settings_ns(e));
-                    depth = 0;
-                    continue;
-                }
-                if !in_settings {
-                    continue;
-                }
-                if is_mc_transparent(qname) {
-                    if depth == 0 && mc_depth == 0 && qname == "mc:AlternateContent" {
-                        outer_ac_start = Some(ev_start);
-                    }
-                    mc_depth += 1;
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == "compat" {
-                    in_compat = true;
-                    compat_depth = 1;
-                } else if in_compat {
-                    if e.local_name().as_ref() == "compatSetting"
-                        && is_compat_mode_setting(e)
-                        && compat_setting_span.is_none()
-                        && compat_setting_start.is_none()
-                    {
-                        compat_setting_start = Some((ev_start, compat_depth));
-                    }
-                    compat_depth += 1;
-                } else if depth == 0
-                    && insert_compat_pos.is_none()
-                    && post_compat.contains(&e.local_name().as_ref())
+                if depth > 0
+                    && e.local_name().as_ref() == "compatSetting"
+                    && is_compat_mode_setting(e)
+                    && compat_setting_start.is_none()
                 {
-                    insert_compat_pos = Some(outer_ac_start.unwrap_or(ev_start));
+                    compat_setting_start = Some((ev_start, depth));
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
                 let qname = qn.as_ref();
-                if fallback_depth > 0 {
+                if fallback_depth > 0 || is_mc_transparent(qname) {
                     continue;
                 }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    settings_ns = Some(detect_settings_ns(e));
-                    settings_empty_span = Some(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                    break;
-                }
-                if !in_settings || is_mc_transparent(qname) {
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == "compat" {
-                    if compat_empty_span.is_none() {
-                        compat_empty_span = Some((
-                            ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            },
-                            qname.to_string(),
-                        ));
-                    }
-                } else if in_compat
+                if depth > 0
                     && e.local_name().as_ref() == "compatSetting"
                     && is_compat_mode_setting(e)
-                    && compat_setting_span.is_none()
+                    && compat_setting_start.is_none()
                 {
-                    compat_setting_span = Some(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                } else if depth == 0
-                    && insert_compat_pos.is_none()
-                    && post_compat.contains(&e.local_name().as_ref())
-                {
-                    insert_compat_pos = Some(outer_ac_start.unwrap_or(ev_start));
+                    return Ok(Some(ByteSpan {
+                        start: compat_span.start + ev_start,
+                        end: compat_span.start + ev_end,
+                    }));
                 }
             }
             Event::End(ref e) => {
@@ -409,42 +662,19 @@ pub fn upgrade_compatibility_mode_in_settings(
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
-                if fallback_depth > 0 || !in_settings {
+                if fallback_depth > 0 || is_mc_transparent(qname) {
                     continue;
-                }
-                if is_mc_transparent(qname) {
-                    mc_depth = mc_depth.saturating_sub(1);
-                    if mc_depth == 0 {
-                        outer_ac_start = None;
-                    }
-                    continue;
-                }
-                if in_compat {
-                    compat_depth = compat_depth.saturating_sub(1);
-                    if let Some((cs_start, cs_depth)) = compat_setting_start
-                        && compat_depth == cs_depth
-                        && e.local_name().as_ref() == "compatSetting"
-                    {
-                        compat_setting_span = Some(ByteSpan {
-                            start: cs_start,
-                            end: ev_end,
-                        });
-                        compat_setting_start = None;
-                    }
-                    if compat_depth == 0 {
-                        in_compat = false;
-                        if compat_close_pos.is_none() {
-                            compat_close_pos = Some(ev_start);
-                        }
-                    }
-                }
-                if depth == 0 && e.local_name().as_ref() == "settings" {
-                    if insert_compat_pos.is_none() {
-                        insert_compat_pos = Some(ev_start);
-                    }
-                    break;
                 }
                 depth = depth.saturating_sub(1);
+                if let Some((cs_start, cs_depth)) = compat_setting_start
+                    && depth == cs_depth
+                    && e.local_name().as_ref() == "compatSetting"
+                {
+                    return Ok(Some(ByteSpan {
+                        start: compat_span.start + cs_start,
+                        end: compat_span.start + ev_end,
+                    }));
+                }
             }
             _ => {}
         }
@@ -452,76 +682,12 @@ pub fn upgrade_compatibility_mode_in_settings(
 
     if let Some((cs_start, _)) = compat_setting_start {
         return Err(SpanError::XmlParse {
-            offset: cs_start,
+            offset: compat_span.start + cs_start,
             detail: "unclosed <w:compatSetting> element".to_string(),
         });
     }
 
-    let Some(ns) = settings_ns else {
-        return Err(SpanError::XmlParse {
-            offset: 0,
-            detail: "missing <w:settings> root element in word/settings.xml".to_string(),
-        });
-    };
-
-    let ep = &ns.elem_prefix;
-    let ap = &ns.attr_prefix;
-    let compat_setting_xml = format!(
-        r#"<{ep}compatSetting {ap}name="compatibilityMode" {ap}uri="{WORD_COMPAT_URI}" {ap}val="{target_mode}"/>"#
-    );
-
-    let mut patches = PatchSet::new();
-    if let Some(span) = compat_setting_span {
-        let patched_tag =
-            patch_compat_setting_tag(&xml[span.start..span.end], target_mode, &ns.attr_prefix)?;
-        patches.replace(span, patched_tag);
-    } else if let Some(pos) = compat_close_pos {
-        patches.insert_at(pos, compat_setting_xml);
-    } else if let Some((span, compat_qname)) = compat_empty_span {
-        let tag = &xml[span.start..span.end];
-        let open_prefix = tag
-            .strip_suffix("/>")
-            .ok_or_else(|| SpanError::XmlParse {
-                offset: span.start,
-                detail: "malformed self-closing <w:compat/> element".to_string(),
-            })?
-            .trim_end();
-        patches.replace(
-            span,
-            format!("{open_prefix}>{compat_setting_xml}</{compat_qname}>"),
-        );
-    } else if let Some(span) = settings_empty_span {
-        let tag = &xml[span.start..span.end];
-        let open_prefix = tag
-            .strip_suffix("/>")
-            .ok_or_else(|| SpanError::XmlParse {
-                offset: span.start,
-                detail: "malformed self-closing <w:settings/> element".to_string(),
-            })?
-            .trim_end();
-        patches.replace(
-            span,
-            format!(
-                "{open_prefix}><{ep}compat>{compat_setting_xml}</{ep}compat></{}>",
-                ns.root_qname
-            ),
-        );
-    } else if let Some(pos) = insert_compat_pos {
-        patches.insert_at(
-            pos,
-            format!("<{ep}compat>{compat_setting_xml}</{ep}compat>"),
-        );
-    } else {
-        return Err(SpanError::XmlParse {
-            offset: 0,
-            detail: "missing <w:settings> root element in word/settings.xml".to_string(),
-        });
-    }
-
-    let updated = patches.apply(xml)?;
-    crate::verify_well_formed_xml(&updated)?;
-    let changed = updated != xml;
-    Ok((updated, previous_mode, changed))
+    Ok(None)
 }
 
 fn is_compat_mode_setting(e: &quick_xml::events::BytesStart<'_>) -> bool {
@@ -669,48 +835,28 @@ fn patch_compat_setting_tag(
 /// in ECMA-376 `CT_Settings` sequence order.
 /// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
 pub fn ensure_track_revisions(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    ensure_setting_element(
-        settings_xml,
-        "trackRevisions",
-        None,
-        post_elements_after("trackRevisions"),
-    )
+    ensure_setting_element(settings_xml, "trackRevisions", None)
 }
 
 /// Surgically ensures `<w:updateFields w:val="true"/>` is present inside `word/settings.xml`
 /// in ECMA-376 `CT_Settings` sequence order.
 /// Returns `Ok(None)` if already present, or `Ok(Some(updated_xml))` if inserted.
 pub fn ensure_update_fields(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    ensure_setting_element(
-        settings_xml,
-        "updateFields",
-        Some(("val", "true")),
-        post_elements_after("updateFields"),
-    )
+    ensure_setting_element(settings_xml, "updateFields", Some(("val", "true")))
 }
 
 /// Surgically ensures `<w:evenAndOddHeaders/>` is present inside `word/settings.xml`
 /// in ECMA-376 `CT_Settings` sequence order.
 /// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
 pub fn ensure_even_and_odd_headers(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    ensure_setting_element(
-        settings_xml,
-        "evenAndOddHeaders",
-        None,
-        post_elements_after("evenAndOddHeaders"),
-    )
+    ensure_setting_element(settings_xml, "evenAndOddHeaders", None)
 }
 
 /// Surgically ensures `<w:mirrorMargins/>` is present inside `word/settings.xml`
 /// in ECMA-376 `CT_Settings` sequence order.
 /// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
 pub fn ensure_mirror_margins(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    ensure_setting_element(
-        settings_xml,
-        "mirrorMargins",
-        None,
-        post_elements_after("mirrorMargins"),
-    )
+    ensure_setting_element(settings_xml, "mirrorMargins", None)
 }
 
 /// Returns `true` if `<w:evenAndOddHeaders/>` is enabled in `word/settings.xml`,
@@ -739,7 +885,6 @@ pub fn set_even_and_odd_headers(
         settings_xml,
         "evenAndOddHeaders",
         "<w:evenAndOddHeaders/>",
-        post_elements_after("evenAndOddHeaders"),
         enabled,
     )
 }
@@ -754,13 +899,7 @@ pub fn set_mirror_margins(
     settings_xml: Option<&str>,
     enabled: bool,
 ) -> Result<Option<String>, SpanError> {
-    set_ct_on_off_setting(
-        settings_xml,
-        "mirrorMargins",
-        "<w:mirrorMargins/>",
-        post_elements_after("mirrorMargins"),
-        enabled,
-    )
+    set_ct_on_off_setting(settings_xml, "mirrorMargins", "<w:mirrorMargins/>", enabled)
 }
 
 fn parse_ct_on_off_setting(settings_xml: Option<&str>, local_name: &str) -> bool {
@@ -834,11 +973,10 @@ fn set_ct_on_off_setting(
     settings_xml: Option<&str>,
     local_name: &str,
     default_element_xml: &str,
-    post_elements: &[&str],
     enabled: bool,
 ) -> Result<Option<String>, SpanError> {
     match (settings_xml, enabled) {
-        (Some(xml), true) => ensure_setting_element(xml, local_name, None, post_elements),
+        (Some(xml), true) => ensure_setting_element(xml, local_name, None),
         (None, true) => {
             let created = format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="{WML_NS_URI}">{default_element_xml}</w:settings>"#
@@ -858,92 +996,14 @@ fn remove_setting_element(
         return Ok(None);
     }
 
-    let mut reader = Reader::from_str(settings_xml);
-    reader.config_mut().trim_text(false);
-    let mut patches = PatchSet::new();
-    let mut in_settings = false;
-    let mut depth = 0usize;
-    let mut fallback_depth = 0usize;
-    let mut target_start: Option<(usize, usize)> = None;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
-            offset: ev_start,
-            detail: e.to_string(),
-        })?;
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    in_settings = true;
-                    depth = 0;
-                } else if in_settings && !is_mc_transparent(qname) {
-                    if depth == 0 && e.local_name().as_ref() == local_name && target_start.is_none()
-                    {
-                        target_start = Some((ev_start, depth));
-                    }
-                    depth += 1;
-                }
-            }
-            Event::Empty(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if fallback_depth > 0 || is_mc_transparent(qname) {
-                    continue;
-                }
-                if in_settings && depth == 0 && e.local_name().as_ref() == local_name {
-                    patches.delete(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                }
-            }
-            Event::End(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 || !in_settings || is_mc_transparent(qname) {
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == "settings" {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-                if let Some((start, open_depth)) = target_start
-                    && depth == open_depth
-                    && e.local_name().as_ref() == local_name
-                {
-                    target_start = None;
-                    patches.delete(ByteSpan { start, end: ev_end });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((start, _)) = target_start {
-        return Err(SpanError::XmlParse {
-            offset: start,
-            detail: format!("unclosed <w:{local_name}> element"),
-        });
-    }
-
-    if patches.is_empty() {
+    let scan = scan_settings_top_level(settings_xml, local_name)?;
+    if scan.matches.is_empty() {
         return Ok(None);
+    }
+
+    let mut patches = PatchSet::new();
+    for m in scan.matches {
+        patches.delete(m.span);
     }
     patches.apply(settings_xml).map(Some)
 }
@@ -969,192 +1029,39 @@ fn ensure_setting_element(
     settings_xml: &str,
     local_name: &str,
     attr_val: Option<(&str, &str)>,
-    post_elements: &[&str],
 ) -> Result<Option<String>, SpanError> {
-    struct FoundSetting {
-        span: ByteSpan,
-        truthy: bool,
-    }
-
-    let mut reader = Reader::from_str(settings_xml);
-    reader.config_mut().trim_text(false);
-    let mut in_settings = false;
-    let mut settings_ns: Option<SettingsNs> = None;
-    let mut depth = 0usize;
-    let mut fallback_depth = 0usize;
-    let mut mc_depth = 0usize;
-    let mut outer_ac_start: Option<usize> = None;
-    let mut insert_pos: Option<usize> = None;
-    let mut settings_close_pos: Option<usize> = None;
-    let mut settings_empty_span: Option<ByteSpan> = None;
-    let mut existing_start: Option<(usize, usize, bool)> = None;
-    let mut found: Vec<FoundSetting> = Vec::new();
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
-            offset: ev_start,
-            detail: e.to_string(),
-        })?;
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    in_settings = true;
-                    settings_ns = Some(detect_settings_ns(e));
-                    depth = 0;
-                    continue;
-                }
-                if !in_settings {
-                    continue;
-                }
-                if is_mc_transparent(qname) {
-                    if depth == 0 && mc_depth == 0 && qname == "mc:AlternateContent" {
-                        outer_ac_start = Some(ev_start);
-                    }
-                    mc_depth += 1;
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == local_name && existing_start.is_none() {
-                    existing_start = Some((ev_start, depth, is_ct_on_off_truthy(e)));
-                } else if depth == 0
-                    && insert_pos.is_none()
-                    && post_elements.contains(&e.local_name().as_ref())
-                {
-                    insert_pos = Some(outer_ac_start.unwrap_or(ev_start));
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    settings_ns = Some(detect_settings_ns(e));
-                    settings_empty_span = Some(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                    break;
-                }
-                if !in_settings || is_mc_transparent(qname) {
-                    continue;
-                }
-                if depth == 0 {
-                    if e.local_name().as_ref() == local_name {
-                        found.push(FoundSetting {
-                            span: ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            },
-                            truthy: is_ct_on_off_truthy(e),
-                        });
-                    } else if insert_pos.is_none()
-                        && post_elements.contains(&e.local_name().as_ref())
-                    {
-                        insert_pos = Some(outer_ac_start.unwrap_or(ev_start));
-                    }
-                }
-            }
-            Event::End(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 || !in_settings {
-                    continue;
-                }
-                if is_mc_transparent(qname) {
-                    mc_depth = mc_depth.saturating_sub(1);
-                    if mc_depth == 0 {
-                        outer_ac_start = None;
-                    }
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == "settings" {
-                    settings_close_pos = Some(ev_start);
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-                if let Some((start, open_depth, truthy)) = existing_start
-                    && depth == open_depth
-                    && e.local_name().as_ref() == local_name
-                {
-                    existing_start = None;
-                    found.push(FoundSetting {
-                        span: ByteSpan { start, end: ev_end },
-                        truthy,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some((start, _, _)) = existing_start {
-        return Err(SpanError::XmlParse {
-            offset: start,
-            detail: format!("unclosed <w:{local_name}> element"),
-        });
-    }
-
-    let Some(ns) = settings_ns else {
+    let scan = scan_settings_top_level(settings_xml, local_name)?;
+    let Some(ns) = scan.ns.as_ref() else {
         return Err(SpanError::XmlParse {
             offset: 0,
             detail: "missing <w:settings> root element in word/settings.xml".to_string(),
         });
     };
 
-    let element_xml = format_setting_elem(&ns, local_name, attr_val);
+    let element_xml = format_setting_elem(ns, local_name, attr_val);
     let mut patches = PatchSet::new();
 
-    if let Some(span) = settings_empty_span {
-        let tag = &settings_xml[span.start..span.end];
-        let open_prefix = tag
-            .strip_suffix("/>")
-            .ok_or_else(|| SpanError::XmlParse {
-                offset: span.start,
-                detail: "malformed self-closing <w:settings/> element".to_string(),
-            })?
-            .trim_end();
-        patches.replace(
-            span,
-            format!("{open_prefix}>{element_xml}</{}>", ns.root_qname),
-        );
-    } else if found.is_empty() {
-        let pos = insert_pos
-            .or(settings_close_pos)
-            .ok_or_else(|| SpanError::XmlParse {
-                offset: 0,
-                detail: "missing </w:settings> closing tag in word/settings.xml".to_string(),
-            })?;
+    if let Some(span) = scan.settings_empty_span {
+        let expanded = expand_self_closing_settings_root(settings_xml, span, ns, &element_xml)?;
+        patches.replace(span, expanded);
+    } else if scan.matches.is_empty() {
+        let pos = scan.insert_offset().ok_or_else(|| SpanError::XmlParse {
+            offset: 0,
+            detail: "missing </w:settings> closing tag in word/settings.xml".to_string(),
+        })?;
         patches.insert_at(pos, element_xml);
-    } else if found.iter().any(|f| f.truthy) {
-        if found.iter().all(|f| f.truthy) {
+    } else if scan.matches.iter().any(|f| f.truthy) {
+        if scan.matches.iter().all(|f| f.truthy) {
             return Ok(None);
         }
-        for f in found {
+        for f in scan.matches {
             if !f.truthy {
                 patches.delete(f.span);
             }
         }
-    } else {
-        patches.replace(found[0].span, element_xml);
-        for f in &found[1..] {
+    } else if let Some((first, rest)) = scan.matches.split_first() {
+        patches.replace(first.span, element_xml);
+        for f in rest {
             patches.delete(f.span);
         }
     }
@@ -1167,69 +1074,7 @@ fn ensure_setting_element(
 /// `<w:updateFields ...>...</w:updateFields>` (paired) elements from `word/settings.xml`,
 /// ignoring XML comments and `<mc:Fallback>`. Returns `Ok(None)` when no `<w:updateFields>` element exists.
 pub fn remove_update_fields(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    if !settings_xml.contains("updateFields") {
-        return Ok(None);
-    }
-
-    let mut reader = Reader::from_str(settings_xml);
-    reader.config_mut().trim_text(false);
-    let mut patches = PatchSet::new();
-    let mut uf_depth = 0usize;
-    let mut uf_start = 0usize;
-    let mut fallback_depth = 0usize;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
-            offset: ev_start,
-            detail: e.to_string(),
-        })?;
-        let ev_end = reader.buffer_position() as usize;
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
-                fallback_depth += 1;
-            }
-            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" => {
-                fallback_depth = fallback_depth.saturating_sub(1);
-            }
-            _ if fallback_depth > 0 => {}
-            Event::Empty(ref e) if uf_depth == 0 && e.local_name().as_ref() == "updateFields" => {
-                patches.delete(ByteSpan {
-                    start: ev_start,
-                    end: ev_end,
-                });
-            }
-            Event::Start(ref e) if e.local_name().as_ref() == "updateFields" => {
-                if uf_depth == 0 {
-                    uf_start = ev_start;
-                }
-                uf_depth += 1;
-            }
-            Event::End(ref e) if e.local_name().as_ref() == "updateFields" && uf_depth > 0 => {
-                uf_depth -= 1;
-                if uf_depth == 0 {
-                    patches.delete(ByteSpan {
-                        start: uf_start,
-                        end: ev_end,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if uf_depth != 0 {
-        return Err(SpanError::XmlParse {
-            offset: uf_start,
-            detail: "unclosed <w:updateFields> element".to_string(),
-        });
-    }
-
-    if patches.is_empty() {
-        return Ok(None);
-    }
-    patches.apply(settings_xml).map(Some)
+    remove_setting_element(settings_xml, "updateFields")
 }
 
 /// Surgically removes truthy `w:dirty="true"` / `w:dirty="1"` attributes (single or double
@@ -1746,6 +1591,16 @@ mod tests {
             paired_ws_removed,
             r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#
         );
+
+        // Nested <w:updateFields> or elements outside <w:settings> are never removed.
+        let nested_uf = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:updateFields w:val="true"/></w:compat></w:settings>"#;
+        assert!(remove_update_fields(nested_uf).unwrap().is_none());
+
+        let outside_settings = r#"<w:other xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:other>"#;
+        assert!(remove_update_fields(outside_settings).unwrap().is_none());
+
+        let unclosed_uf = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true">"#;
+        assert!(remove_update_fields(unclosed_uf).is_err());
 
         // 4. strip_dirty_field_attrs handles default-ns, custom prefix, and entity-encoded values.
         let dirty_ns_ent = concat!(

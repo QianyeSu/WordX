@@ -27,8 +27,8 @@ use wordx_review::{
     MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
     ParaSelector, RichMode, ScopeQuery, SdtSelector, SplitParaOptions, StatsFilterOptions,
     TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
-    clear_direct_formatting, edit_delete_paragraph, edit_insert_paragraph, edit_split_paragraph,
-    format_math_in_scope, format_para_with_clear_tabs, format_preset,
+    clear_direct_formatting_for_indices, edit_delete_paragraph, edit_insert_paragraph,
+    edit_split_paragraph, format_math_in_scope, format_para_with_clear_tabs, format_preset,
     format_revision_summary_markdown, format_text, list_bookmarks, list_figures, list_hyperlinks,
     list_notes, list_numbered_paragraphs, list_styles, list_textboxes, list_xrefs, normalize_color,
     parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
@@ -6479,21 +6479,9 @@ fn dispatch_tool_with_opts(
                     )?;
                     let indices = wordx_review::format::resolve_scope(&idx, &scope)
                         .map_err(|e| e.to_string())?;
-                    let mut updated_doc = doc_xml.clone();
-                    let mut cleared = 0usize;
-                    let mut run_idx = 0usize;
-                    while run_idx < indices.len() {
-                        let start = indices[run_idx];
-                        let mut end = start + 1;
-                        while run_idx + 1 < indices.len() && indices[run_idx + 1] == end {
-                            run_idx += 1;
-                            end += 1;
-                        }
-                        updated_doc = clear_direct_formatting(&updated_doc, start, end)
-                            .map_err(|e| e.to_string())?;
-                        cleared += end - start;
-                        run_idx += 1;
-                    }
+                    let cleared = indices.len();
+                    let updated_doc = clear_direct_formatting_for_indices(&doc_xml, &idx, &indices)
+                        .map_err(|e| e.to_string())?;
                     pkg.set_part_string("word/document.xml", &updated_doc);
                     let sr = mcp_commit_package(
                         &mut pkg,
