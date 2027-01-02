@@ -1,13 +1,13 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 
 mod common;
-use common::TempDirGuard;
+use common::{TempDirGuard, run_wordx, run_wordx_json};
 
 fn save_plain(pkg: &mut DocxPackage, path: &Path) {
     pkg.save_atomic(
@@ -19,32 +19,6 @@ fn save_plain(pkg: &mut DocxPackage, path: &Path) {
         },
     )
     .unwrap();
-}
-
-fn run_wordx(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_wordx"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn run_wordx_json(args: &[&str]) -> Value {
-    let out = run_wordx(args);
-    assert!(
-        out.status.success(),
-        "wordx {:?} failed (status={}): stdout={} stderr={}",
-        args,
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON from wordx {:?}: {e}\nstdout={}",
-            args,
-            String::from_utf8_lossy(&out.stdout)
-        )
-    })
 }
 
 fn run_mcp(dir: &Path, requests: &[Value]) -> Vec<Value> {
