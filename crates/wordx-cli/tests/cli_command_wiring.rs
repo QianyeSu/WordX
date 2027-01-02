@@ -173,7 +173,7 @@ fn validate_treats_benign_ole_embeddings_as_advisory_pass_and_fails_vba_macros()
             > 0
     );
 
-    // 4. MCP tools/list (exact 50 tools) + wordx_validate parity
+    // 4. MCP tools/list (exact 51 tools) + wordx_validate parity
     let resps = run_mcp(
         &dir,
         &[
@@ -192,7 +192,7 @@ fn validate_treats_benign_ole_embeddings_as_advisory_pass_and_fails_vba_macros()
             }),
         ],
     );
-    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
     let mcp_ole: Value =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -279,7 +279,7 @@ fn format_toc_populate_refreshes_existing_sdt_toc_with_cover_table_at_p0_without
     assert!(doc_xml.contains("1.1 Background"));
     assert!(!doc_xml.contains("Stale Entry"));
 
-    // MCP wordx_format_apply (target="toc", no after) also refreshes in place and keeps 50 tools
+    // MCP wordx_format_apply (target="toc", no after) also refreshes in place and keeps 51 tools
     let resps = run_mcp(
         &dir,
         &[
@@ -300,7 +300,7 @@ fn format_toc_populate_refreshes_existing_sdt_toc_with_cover_table_at_p0_without
             }),
         ],
     );
-    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+    assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
     let mcp_toc: Value =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(

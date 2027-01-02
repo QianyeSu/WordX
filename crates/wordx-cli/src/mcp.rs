@@ -13,7 +13,9 @@ use wordx_cite::{
     SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
 };
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
-use wordx_pkg::{DocxPackage, NewDocPreset, PaperPreset, sha256_file_hex, sha256_hex};
+use wordx_pkg::{
+    DocxPackage, NewDocPreset, PaperPreset, session_backup_path, sha256_file_hex, sha256_hex,
+};
 use wordx_review::edit::{ReplaceTextOptions, edit_replace_text_detailed};
 use wordx_review::format::inspect_formatting_with_settings;
 use wordx_review::layout::list_sections_with_settings;
@@ -64,8 +66,8 @@ use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
     apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect_with_predecoded, apply_textbox_replace, build_inspect_report_fast,
-    build_inspect_report_from_cached, build_lint_issues_with_predecoded,
+    apply_template_inspect_with_predecoded, apply_textbox_replace, apply_undo_with_bridge,
+    build_inspect_report_fast, build_inspect_report_from_cached, build_lint_issues_with_predecoded,
     build_outline_report_with_predecoded, build_read_page_with_scope,
     build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
     build_validate_report_from_cached, collect_searchable_parts, commit_package,
@@ -1735,6 +1737,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
                 || (opt_str(args, "action") == Some("sync_fields")
                     && opt_bool(args, "dry_run", false)))
         }
+        "wordx_undo" => !opt_bool(args, "dry_run", false),
         _ => true,
     }
 }
@@ -3476,6 +3479,25 @@ fn dispatch_tool_with_opts(
     let no_overwrite = opts.no_overwrite;
     let strict_zotero_sandbox = sandbox.has_explicit_roots() || opts.untrusted_fence;
     match name {
+        "wordx_undo" => {
+            let dry_run = opt_bool(args, "dry_run", false);
+            let file_raw = req_str(args, "file")?;
+            let target = if dry_run {
+                sandbox.check_dry_run_output_path(Path::new(file_raw))?
+            } else {
+                sandbox.check_write_path(Path::new(file_raw))?
+            };
+            let backup_path = session_backup_path(&target);
+            let _ = sandbox.check_read_path(&backup_path)?;
+            let expected_sha256 = opt_str(args, "if_match");
+            let word_sync = opt_bool(args, "word_sync", false);
+            let rep = apply_undo_with_bridge(&target, expected_sha256, dry_run, word_sync, None)?;
+            *write_hashes = Some(WriteHashes {
+                sha256_before: rep.target_sha256_before.clone(),
+                sha256_after: rep.target_sha256_after.clone(),
+            });
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
+        }
         "wordx_new" => {
             let dry_run = opt_bool(args, "dry_run", false);
             let file_raw = req_str(args, "file")?;
@@ -10343,6 +10365,17 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_undo",
+            "Atomically restore a .docx file from its rolling *.backup_session.docx session backup, with optional dry_run preview, if_match SHA-256 optimistic lock, and word_sync.",
+            json!({
+                "file": { "type": "string", "description": "Path to the .docx file to restore from its rolling *.backup_session.docx backup" },
+                "dry_run": { "type": "boolean", "description": "Validate the session backup and preview restore metadata without modifying the target file" },
+                "if_match": { "type": "string", "description": "Expected SHA-256 hex digest of the current target file on disk (returns CONFLICT_SHA256 on mismatch)" },
+                "word_sync": { "type": "boolean", "description": "Synchronize a live Microsoft Word window (save/close before atomic restore, reopen after)" }
+            }),
+            &["file"],
+        ),
     ];
     for def in &mut defs {
         if let Some(props) = def
@@ -10514,8 +10547,8 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 50);
-        assert!(tools.len() <= 50);
+        assert_eq!(tools.len(), 51);
+        assert!(tools.len() <= 51);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(name.len() <= 48, "MCP tool name '{name}' exceeds 48 chars");
@@ -14172,7 +14205,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_sync_styles");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
@@ -14458,7 +14491,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_export");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("traveling.docx");
@@ -14802,7 +14835,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
 
@@ -14905,7 +14938,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
         let conv_rep: Value =
@@ -14973,7 +15006,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_bbt");
         let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
@@ -15211,7 +15244,7 @@ mod tests {
 
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_xref_lint");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("xref.docx");
@@ -15333,7 +15366,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -15367,7 +15400,7 @@ mod tests {
 
     #[test]
     fn mcp_meta_get_set_and_style_import_with_if_match_and_fence() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_meta");
         let dir = _dir_guard.path().to_path_buf();
         let target = dir.join("target.docx");
@@ -15513,7 +15546,7 @@ mod tests {
 
     #[test]
     fn mcp_fldsimple_endnote_unformat_and_upgrade_temp_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fldsimple_endnote");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
@@ -15661,7 +15694,7 @@ mod tests {
 
     #[test]
     fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wm_pb");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("wm_pb.docx");
@@ -15735,7 +15768,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_styles_list_search_info_install_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_styles");
         let dir = _dir_guard.path().to_path_buf();
         let src_dir = dir.join("src");
@@ -15825,7 +15858,7 @@ mod tests {
     fn mcp_cite_styles_fetch_remote_search_remove_and_readonly_block() {
         use std::net::TcpListener;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_remote");
         let dir = _dir_guard.path().to_path_buf();
@@ -16140,7 +16173,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_import");
         let dir = _dir_guard.path().to_path_buf();
@@ -16450,7 +16483,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -16475,7 +16508,7 @@ mod tests {
 
     #[test]
     fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_comments_summary");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("review.docx");
@@ -16781,7 +16814,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -16908,7 +16941,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -17066,8 +17099,8 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
-        assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
+        assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 51);
         assert_eq!(resps[1]["result"]["isError"], false);
         assert!(
             resps[1]["result"]["content"][0]["text"]
@@ -17125,7 +17158,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sync_fields");
         let dir = _dir_guard.path().to_path_buf();
@@ -17425,7 +17458,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let fonts_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
@@ -17555,7 +17588,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("<untrusted_docx_content>"));
@@ -17674,7 +17707,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let val: Value =
@@ -17696,7 +17729,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_audit_and_lint_naked_superscript_fenced_roundtrip() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_naked_sup");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("naked.docx");
@@ -17905,7 +17938,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let audit_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -17994,7 +18027,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 2);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let raw = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
@@ -18190,7 +18223,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(
             resps[1]["result"]["structuredContent"]["code"],
@@ -18360,7 +18393,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let fig_res: Value =
@@ -18554,7 +18587,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[2]["result"]["isError"], true);
         assert_eq!(
@@ -18581,7 +18614,7 @@ mod tests {
     #[test]
     fn mcp_word_sync_schemas_and_commit_opts_plumbing() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
 
         let mut mutating_count = 0usize;
         for def in defs {
@@ -18752,7 +18785,7 @@ mod tests {
 
     #[test]
     fn mcp_sanitize_and_xref_sync_readonly_guard_and_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         assert!(!tool_is_mutating(
             "wordx_sanitize",
@@ -18991,7 +19024,7 @@ mod tests {
 
     #[test]
     fn mcp_wordx_diff_readonly_guard_and_output_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         assert!(tool_is_mutating("wordx_diff", &json!({})));
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_diff_guard");
@@ -19206,7 +19239,7 @@ mod tests {
 
     #[test]
     fn mcp_overwrite_false_and_no_overwrite_policy_guard() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite");
         let dir = _dir_guard.path().to_path_buf();
@@ -19382,7 +19415,7 @@ mod tests {
     #[test]
     fn mcp_wordx_link_update_atomic_multipart_cache_invalidation_and_readonly_guard() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
         let link_def = defs.iter().find(|d| d["name"] == "wordx_link").unwrap();
         let actions = link_def["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
@@ -19934,7 +19967,7 @@ mod tests {
 
     #[test]
     fn mcp_toc_toc_styles_clean_outline_and_sanitize_clear_update_fields_preserve_50_tools() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_toc_outline_sanitize");
         let dir = _dir_guard.path().to_path_buf();
@@ -20030,7 +20063,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let clean_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -20068,7 +20101,7 @@ mod tests {
 
     #[test]
     fn mcp_citation_and_bib_style_suite_preserves_50_tools() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_bib_suite");
         let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
@@ -20229,7 +20262,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 11);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let parse_text = |idx: usize| -> Value {
             serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
@@ -20406,7 +20439,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 12);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
 
         let parse_ok = |i: usize| -> Value {
             assert_eq!(
@@ -20565,7 +20598,7 @@ mod tests {
     #[test]
     fn mcp_keeps_exact_50_tools_and_wires_fit_text_clear_char_spacing_and_pt_strings() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
 
         let table_edit_schema = defs
             .iter()
@@ -20659,7 +20692,7 @@ mod tests {
     #[test]
     fn mcp_indent_heading_scope_font_and_cite_e2e_and_tool_count_50() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50);
+        assert_eq!(defs.len(), 51);
         let fmt_schema = defs
             .iter()
             .find(|d| d["name"] == "wordx_format_apply")
@@ -21012,7 +21045,7 @@ mod tests {
 
     #[test]
     fn mcp_bbt_url_ssrf_and_crlf_validation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         for ok in [
             "127.0.0.1:23119",
@@ -21551,7 +21584,7 @@ mod tests {
 
     #[test]
     fn mcp_style_ref_symlinks_and_cache_invalidation() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_style_symlink_sandbox");
@@ -21810,7 +21843,7 @@ mod tests {
 
     #[test]
     fn mcp_no_overwrite_secondary_destinations() {
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite_secondary");
@@ -22081,7 +22114,7 @@ mod tests {
     #[test]
     fn mcp_tool_count_and_extended_schemas() {
         let defs = build_tool_definitions();
-        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+        assert_eq!(defs.len(), 51, "MCP tool ceiling must stay exactly 51");
 
         let find_tool = |name: &str| -> &Value {
             defs.iter()
@@ -22533,7 +22566,7 @@ mod tests {
     #[test]
     fn mcp_cite_sync_preview_supports_csl_and_styles_dir_keeping_50_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 50, "MCP tool ceiling must stay exactly 50");
+        assert_eq!(defs.len(), 51, "MCP tool ceiling must stay exactly 51");
 
         let _dir_guard = crate::config::TempDirGuard::create_unique("mcp_csl_102");
         let dir = _dir_guard.path().to_path_buf();
@@ -22645,7 +22678,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let body: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -22760,7 +22793,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 51);
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
@@ -22991,7 +23024,7 @@ mod tests {
         for (idx, resp) in ok_resps.iter().enumerate() {
             assert_eq!(resp["result"]["isError"], false, "allowed {idx}: {resp}");
         }
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
 
         let _ = fs::remove_file(&outside_existing);
     }
@@ -23024,7 +23057,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_definitions().len(), 51);
         let tools_def = tool_definitions();
         let rep_tool = tools_def
             .iter()
@@ -24702,5 +24735,388 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_undo_restores_session_backup_and_invalidates_cache() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_undo_live");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("manuscript.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Original baseline text.</w:t></w:r></w:p><w:sectPr/></w:body>"#,
+                r#"</w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+        let original_sha = sha256_file_hex(&doc_path).unwrap();
+        let doc_s = doc_path.display().to_string();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let core_opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            ..McpOptions::default()
+        };
+
+        // 1. Read -> Edit (creates rolling backup) -> Read edited -> Undo -> Read restored
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &doc_s, "para": "p0", "old": "Original baseline", "new": "Unwanted edit" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &core_opts,
+            &cfg,
+        )
+        .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        let core_tools = resps[0]["result"]["tools"].as_array().unwrap();
+        assert!(
+            core_tools.iter().any(|t| t["name"] == "wordx_undo"),
+            "wordx_undo must be exposed in default core toolset"
+        );
+
+        assert_eq!(resps[1]["result"]["isError"], false, "edit: {}", resps[1]);
+        let edit_payload: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let edited_sha = edit_payload["sha256_after"].as_str().unwrap().to_string();
+        assert_ne!(edited_sha, original_sha);
+
+        let read_edited: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(read_edited["items"][0]["text"], "Unwanted edit text.");
+
+        assert_eq!(resps[3]["result"]["isError"], false, "undo: {}", resps[3]);
+        let undo_payload: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(undo_payload["dry_run"], false);
+        assert_eq!(undo_payload["backup_sha256"], original_sha);
+        assert_eq!(undo_payload["target_sha256_before"], edited_sha);
+        assert_eq!(undo_payload["target_sha256_after"], original_sha);
+        assert_eq!(undo_payload["sha256_before"], edited_sha);
+        assert_eq!(undo_payload["sha256_after"], original_sha);
+        assert_eq!(undo_payload["word_reopened"], false);
+
+        let read_restored: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(read_restored["items"][0]["text"], "Original baseline text.");
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), original_sha);
+    }
+
+    #[test]
+    fn mcp_undo_dry_run_readonly_if_match_missing_no_overwrite_and_symlink_guards() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_undo_guards");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("guarded.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Version one.</w:t></w:r></w:p><w:sectPr/></w:body>"#,
+                r#"</w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+        let v1_sha = sha256_file_hex(&doc_path).unwrap();
+        let doc_s = doc_path.display().to_string();
+
+        let rw_sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Missing backup error before any edit
+        let missing_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s } }
+            })
+        );
+        let mut missing_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(missing_req.as_bytes()),
+            &mut missing_out,
+            &rw_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let missing_resp: Value =
+            serde_json::from_str(String::from_utf8(missing_out).unwrap().trim()).unwrap();
+        assert_eq!(
+            missing_resp["result"]["isError"], true,
+            "missing backup must error: {missing_resp}"
+        );
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), v1_sha);
+
+        // Perform an edit so *.backup_session.docx is created
+        let edit_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &doc_s, "para": "p0", "old": "Version one", "new": "Version two" } }
+            })
+        );
+        let mut edit_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(edit_req.as_bytes()),
+            &mut edit_out,
+            &rw_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let v2_sha = sha256_file_hex(&doc_path).unwrap();
+        assert_ne!(v2_sha, v1_sha);
+
+        // 2. dry_run preview succeeds under --read-only, while live undo is denied
+        let ro_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s, "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps.len(), 2);
+        assert_eq!(
+            ro_resps[0]["result"]["isError"], false,
+            "dry_run must succeed under --read-only: {}",
+            ro_resps[0]
+        );
+        let dry_payload: Value = serde_json::from_str(
+            ro_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dry_payload["dry_run"], true);
+        assert_eq!(dry_payload["backup_sha256"], v1_sha);
+        assert_eq!(dry_payload["target_sha256_before"], v2_sha);
+        assert!(dry_payload["target_sha256_after"].is_null());
+        assert_eq!(dry_payload["sha256_before"], v2_sha);
+        assert!(dry_payload["sha256_after"].is_null());
+
+        assert_eq!(
+            ro_resps[1]["result"]["isError"], true,
+            "live undo must be denied under --read-only: {}",
+            ro_resps[1]
+        );
+        assert_eq!(
+            ro_resps[1]["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), v2_sha);
+
+        // 3. if_match mismatch returns CONFLICT_SHA256 without modifying target
+        let mismatch_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s, "if_match": "0000000000000000000000000000000000000000000000000000000000000000" } }
+            })
+        );
+        let mut mismatch_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(mismatch_req.as_bytes()),
+            &mut mismatch_out,
+            &rw_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let mismatch_resp: Value =
+            serde_json::from_str(String::from_utf8(mismatch_out).unwrap().trim()).unwrap();
+        assert_eq!(mismatch_resp["result"]["isError"], true, "{mismatch_resp}");
+        assert_eq!(
+            mismatch_resp["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), v2_sha);
+
+        // 4. --no-overwrite denies live undo without modifying target
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let no_ow_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_undo", "arguments": { "file": &doc_s } }
+            })
+        );
+        let mut no_ow_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(no_ow_req.as_bytes()),
+            &mut no_ow_out,
+            &rw_sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let no_ow_resp: Value =
+            serde_json::from_str(String::from_utf8(no_ow_out).unwrap().trim()).unwrap();
+        assert_eq!(no_ow_resp["result"]["isError"], true, "{no_ow_resp}");
+        assert_eq!(
+            no_ow_resp["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), v2_sha);
+
+        // 5. Symlinked backup pointing outside read roots is rejected by sandbox
+        #[cfg(unix)]
+        {
+            let _outside_guard =
+                crate::config::TempDirGuard::create_unique("wordx_mcp_undo_outside");
+            let outside_backup = _outside_guard.path().join("outside.docx");
+            let backup_path = session_backup_path(&doc_path);
+            fs::copy(&backup_path, &outside_backup).unwrap();
+            fs::remove_file(&backup_path).unwrap();
+            std::os::unix::fs::symlink(&outside_backup, &backup_path).unwrap();
+
+            let sym_req = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": { "name": "wordx_undo", "arguments": { "file": &doc_s } }
+                })
+            );
+            let mut sym_out = Vec::new();
+            run_mcp_server(
+                Cursor::new(sym_req.as_bytes()),
+                &mut sym_out,
+                &rw_sandbox,
+                &cfg,
+            )
+            .unwrap();
+            let sym_resp: Value =
+                serde_json::from_str(String::from_utf8(sym_out).unwrap().trim()).unwrap();
+            assert_eq!(
+                sym_resp["result"]["isError"], true,
+                "symlinked backup outside sandbox must be denied: {sym_resp}"
+            );
+            assert_eq!(
+                sym_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{sym_resp}"
+            );
+            assert_eq!(sha256_file_hex(&doc_path).unwrap(), v2_sha);
+        }
     }
 }
