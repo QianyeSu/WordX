@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -9543,8 +9543,8 @@ fn tool_def(name: &str, description: &str, properties: Value, required: &[&str])
 }
 
 pub fn tool_definitions() -> &'static [Value] {
-    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-    TOOLS.get_or_init(build_tool_definitions)
+    static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(build_tool_definitions);
+    &TOOLS
 }
 
 fn build_tool_definitions() -> Vec<Value> {

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -186,14 +186,13 @@ pub(super) fn check_pagination_rules_with_scan(
 }
 
 fn hidden_caps_unit_panel_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"\([a-z]\)|\bpanels?\s+[a-z]\b|\b(?:m/s|m\s*s(?:-|−)?1|s(?:-|−)1|kg|Td|hPa|kPa|Pa|km|mm|cm|nm|µm|um|yr|mol|kJ|MW|GW|ppmv|ppb|psu|dB)\b|\bp\s*[<>=]\s*0\.\d+",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 pub(super) fn parse_xml_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {

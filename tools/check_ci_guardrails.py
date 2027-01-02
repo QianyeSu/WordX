@@ -44,6 +44,9 @@ TRACKER_COMMENT_RE = re.compile(
     r"\b(?:issue\s*#\d+|issue_\d+|wave\s*\d+|pr\s*#\d+)\b",
     re.IGNORECASE,
 )
+STATIC_ONCELOCK_RE = re.compile(
+    r"\bstatic\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:(?:std|core)::sync::)?OnceLock\s*<"
+)
 OVERSIZED_FILE_LINE_THRESHOLD = 3000
 
 WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s+)?uses\s*:\s*(.+?)\s*$")
@@ -164,6 +167,50 @@ def scan_domain_naming(root: pathlib.Path) -> list[str]:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
         errors.extend(check_domain_naming_source(rel, text))
+    return errors
+
+
+def check_static_oncelock_source(rel_path: str, text: str) -> list[str]:
+    """Reject static OnceLock declarations under crates/*/src/ in favor of std::sync::LazyLock."""
+    parts = pathlib.PurePosixPath(rel_path).parts
+    if not (len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src" and rel_path.endswith(".rs")):
+        return []
+    newlines = [idx for idx, ch in enumerate(text) if ch == "\n"]
+    code_chars = list(text)
+    for match in RUST_TOKEN_RE.finditer(text):
+        lexeme = match.group(0)
+        if lexeme.startswith(
+            ("//", "/*", '"', 'b"', 'c"', 'r"', "r#", 'br"', "br#", 'cr"', "cr#")
+        ):
+            start, end = match.span()
+            for pos in range(start, end):
+                if code_chars[pos] != "\n":
+                    code_chars[pos] = " "
+    code_only = "".join(code_chars)
+    raw_lines = text.splitlines()
+    errors: list[str] = []
+    for match in STATIC_ONCELOCK_RE.finditer(code_only):
+        lineno = bisect_right(newlines, match.start()) + 1
+        snippet = raw_lines[lineno - 1].strip() if lineno - 1 < len(raw_lines) else ""
+        errors.append(
+            f"static OnceLock declaration (use std::sync::LazyLock instead): "
+            f"{rel_path}:{lineno}: {snippet}"
+        )
+    return errors
+
+
+def scan_static_oncelock(root: pathlib.Path) -> list[str]:
+    """Scan all tracked .rs files under crates/*/src/ for static OnceLock declarations."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("crates",)):
+        if path.suffix != ".rs":
+            continue
+        rel = path.relative_to(root).as_posix()
+        parts = pathlib.PurePosixPath(rel).parts
+        if not (len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_static_oncelock_source(rel, text))
     return errors
 
 
@@ -896,10 +943,11 @@ def run_cpd(
 
 
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
-    """Run privacy path scan, domain-naming hygiene, workflow pinning, and optional PR-diff checks."""
+    """Run privacy path scan, domain-naming hygiene, static OnceLock, workflow pinning, and optional PR-diff checks."""
     errors: list[str] = []
     errors.extend(scan_local_paths(root))
     errors.extend(scan_domain_naming(root))
+    errors.extend(scan_static_oncelock(root))
     errors.extend(scan_workflow_action_pinning(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
@@ -1126,6 +1174,36 @@ def run_self_test() -> None:
         errs = check_workflow_action_pinning_source(".github/workflows/ci.yml", bad_uses)
         assert len(errs) == 1, (bad_uses, errs)
         assert ".github/workflows/ci.yml:1:" in errs[0], errs[0]
+
+    # 8. Static OnceLock guardrail (reject static OnceLock under crates/*/src/, allow struct fields)
+    for bad_static in (
+        "static FOO: OnceLock<i32> = OnceLock::new();\n",
+        "pub(crate) static BAR: std::sync::OnceLock<Option<Regex>> = OnceLock::new();\n",
+        "static BAZ: core::sync::OnceLock<Vec<String>> = OnceLock::new();\n",
+        "static MULTI:\n    OnceLock<u32> = OnceLock::new();\n",
+    ):
+        errs = check_static_oncelock_source("crates/wordx-review/src/xref.rs", bad_static)
+        assert len(errs) == 1, (bad_static, errs)
+        assert "LazyLock" in errs[0], errs[0]
+
+    allowed_oncelock_src = (
+        "use std::sync::{LazyLock, OnceLock};\n"
+        "struct CachedDoc {\n"
+        "    inspect_report: OnceLock<Value>,\n"
+        "    validate_report: OnceLock<Value>,\n"
+        "}\n"
+        "static OK: LazyLock<i32> = LazyLock::new(|| 42);\n"
+        "// Do not declare static FOO: OnceLock<i32> here\n"
+        'const DOC: &str = "static FOO: OnceLock<i32> = OnceLock::new();";\n'
+    )
+    assert check_static_oncelock_source("crates/wordx-cli/src/mcp.rs", allowed_oncelock_src) == []
+    assert (
+        check_static_oncelock_source(
+            "crates/wordx-cli/tests/integration.rs",
+            "static FOO: OnceLock<i32> = OnceLock::new();\n",
+        )
+        == []
+    )
 
     print("SELF_TEST_OK")
 

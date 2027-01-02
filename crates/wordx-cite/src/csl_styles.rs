@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -342,8 +342,7 @@ fn catalog_entry(
 /// Built-in curated academic journal alias catalog mapping common journal names
 /// to official Zotero CSL style URIs, default locales, and offline preview modes.
 pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
-    static CATALOG: OnceLock<Vec<JournalAlias>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
+    static CATALOG: LazyLock<Vec<JournalAlias>> = LazyLock::new(|| {
         vec![
             catalog_entry(
                 "nature",
@@ -527,7 +526,8 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                 &["american-chemical-society"],
             ),
         ]
-    })
+    });
+    &CATALOG
 }
 
 pub(crate) fn slug_from_id_or_path(id: &str, file_path: Option<&Path>) -> String {

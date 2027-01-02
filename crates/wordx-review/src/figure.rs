@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -3428,14 +3428,13 @@ pub struct RenumberReport {
 }
 
 fn figure_renumber_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)(\s*)([Ss]?)(\d+)([a-zA-Z]?)",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 /// Safely renumbers `Figure N` / `Fig. N` citations across editable prose & captions

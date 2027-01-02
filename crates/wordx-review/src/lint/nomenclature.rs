@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -13,133 +13,124 @@ use super::xml_scan::InlineParaPagination;
 use super::{LintIssue, LintSeverity};
 
 fn paren_acronym_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(([A-Z][A-Z0-9-]{1,10})s?\)").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\(([A-Z][A-Z0-9-]{1,10})s?\)").ok());
+    RE.as_ref()
 }
 
 fn bureaucratic_plural_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b([A-Za-z]{3,})\((?:e?s)\)").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\b([A-Za-z]{3,})\((?:e?s)\)").ok());
+    RE.as_ref()
 }
 
 fn paren_symbol_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(([^()\r\n]{1,24})\)").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\(([^()\r\n]{1,24})\)").ok());
+    RE.as_ref()
 }
 
 fn caption_prefix_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)|^(?:附?[图表])\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn section_num_prefix_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").ok());
+    RE.as_ref()
 }
 
 fn leading_section_number_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节部分])\s+",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn appendix_or_supp_section_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^(?:appendix|appendices|supplementary\s+(?:note|section|method|discussion|text|information|material)s?|supporting\s+information|extended\s+data)\b(?:\s+[a-z0-9]+)?(?:\s*[:.–—-].*)?$|^附录\s*[a-z0-9一二三四五六七八九十]+(?:\s*[:：.–—-].*)?$",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn bracketed_ref_prefix_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[\d{1,4}\]\s*").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\[\d{1,4}\]\s*").ok());
+    RE.as_ref()
 }
 
 fn numbered_ref_prefix_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{1,4}[.)]\s+").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\d{1,4}[.)]\s+").ok());
+    RE.as_ref()
 }
 
 fn comma_initial_author_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten|st\.?)\s+)*\p{Lu}[\p{L}'’–-]{1,30},\s+(?:\p{Lu}\.|\p{Lu}{1,3}[,;:]|\p{Lu}\s+\p{Lu}\b|\p{Lu}[-–]\p{Lu}\b)",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn any_comma_initial_author_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\p{Lu}[\p{L}'’–-]{1,30},\s+\p{Lu}\.").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\p{Lu}[\p{L}'’–-]{1,30},\s+\p{Lu}\.").ok());
+    RE.as_ref()
 }
 
 fn ref_amp_author_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:,\s*(?:&|and)\s+|\s+&\s+)\p{Lu}[\p{L}'’–-]{1,30}").ok())
-        .as_ref()
+    static RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?:,\s*(?:&|and)\s+|\s+&\s+)\p{Lu}[\p{L}'’–-]{1,30}").ok());
+    RE.as_ref()
 }
 
 fn vancouver_author_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten)\s+)*\p{Lu}[\p{L}'’–-]{1,30}\s+\p{Lu}{1,3},",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn ref_pub_year_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"\((?:18|19|20)\d{2}[a-z]?\)|(?:[.,;]\s*(?:18|19|20)\d{2}[a-z]?(?:[.,;:]|\s|$))",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn ref_strong_bib_marker_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"(?i)(?:\bdoi\s*:|https?://(?:dx\.)?doi\.org/|\b10\.\d{4,9}/\S+|\barxiv:\s*\d{4}\.\d+)|\[(?:J|M|C|D|R|S|P|N|EB/OL|J/OL|M/OL|DB/OL)\]|\b(?:18|19|20)\d{2}[a-z]?;\s*\d+|\b\d{1,4}\s*(?:\(\d{1,4}\))?\s*[,:]\s*(?:pp?\.\s*)?\d{1,6}\s*[–-]\s*\d{1,6}\b|\bpp\.\s*\d{1,6}\s*[–-]\s*\d{1,6}\b",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 fn ref_et_al_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bet\s+al\.").ok()).as_ref()
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\bet\s+al\.").ok());
+    RE.as_ref()
 }
 
 /// Runs deterministic structural, citation, math, spacing, cross-platform font drift
@@ -981,11 +972,10 @@ fn is_standalone_section_header(trimmed: &str) -> bool {
 }
 
 fn list_fragment_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(r"^(?:\(\d+\)|\([A-Za-z]\)|\[\d+\]|\d+\)|[A-Za-z]\)|[•·▪◦●○■□◆◇✓✗\-*]\s+)").ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 pub(crate) fn is_list_fragment_text(trimmed: &str) -> bool {
@@ -1003,14 +993,13 @@ pub(crate) fn is_list_fragment_text(trimmed: &str) -> bool {
 }
 
 fn explicit_heading_prefix_regex() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^(?:\d+(?:[.．]\d+)+\.?\s+\S|\d+(?:[.．]\d+)*[.．、]\s*[\p{Lu}\u{4E00}-\u{9FFF}]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|第[一二三四五六七八九十百千\d]+[章节部分篇](?:\s*\S|\s+\S)|[一二三四五六七八九十百千]+、\s*\S|[（(][一二三四五六七八九十百千]+[）)]\s*\S|(?i:chapter|section|appendix)\s+(?:\d+(?:\.\d+)*|[A-Z])(?:\s*[:：\-–—]\s*|\s+)\S)",
         )
         .ok()
-    })
-    .as_ref()
+    });
+    RE.as_ref()
 }
 
 pub(crate) fn is_explicit_numbered_heading_text(trimmed: &str) -> bool {
