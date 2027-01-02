@@ -219,7 +219,7 @@ fn cli_validate_and_mcp_readonly_guard_with_bom_and_utf16_parity() {
         ],
     );
     assert_eq!(ro_resps.len(), 9);
-    assert_eq!(ro_resps[1]["result"]["tools"].as_array().unwrap().len(), 51);
+    assert_eq!(ro_resps[1]["result"]["tools"].as_array().unwrap().len(), 50);
 
     assert_eq!(ro_resps[2]["result"]["isError"], false, "{}", ro_resps[2]);
     let mcp_val_ok: Value = serde_json::from_str(

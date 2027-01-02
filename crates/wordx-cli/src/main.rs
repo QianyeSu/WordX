@@ -4996,9 +4996,15 @@ enum ProtectCmd {
         /// Optional password to lock protection (OOXML SHA-512 agile hash; never echoed)
         #[arg(long)]
         password: Option<String>,
+        /// Current protection password required when overwriting an existing password-protected document (never echoed)
+        #[arg(long)]
+        current_password: Option<String>,
         /// Also enforce formatting restrictions (`w:formatting="1"`)
         #[arg(long)]
         formatting: bool,
+        /// Bypass current-password verification when overwriting an existing password-protected document
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         commit: CommitArgs,
         /// Emit machine-readable JSON output
@@ -8170,7 +8176,9 @@ fn run_main() -> u8 {
                 file,
                 mode,
                 password,
+                current_password,
                 formatting,
+                force,
                 commit,
                 json,
             } => cmd_protect_set(
@@ -8178,7 +8186,9 @@ fn run_main() -> u8 {
                 commit.output.as_deref(),
                 &mode,
                 password.as_deref(),
+                current_password.as_deref(),
                 formatting,
+                force,
                 make_commit(commit.dry_run, commit.word_sync, &cfg, commit.if_match),
                 json,
             ),

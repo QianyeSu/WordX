@@ -487,7 +487,7 @@ fn mcp_e2e_50_tools_hashes_scopes_and_section_duality() {
     assert_eq!(resps.len(), 16);
 
     let tools = resps[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 51, "MCP tool count must remain exactly 51");
+    assert_eq!(tools.len(), 50, "MCP tool count must remain exactly 50");
     let fmt_tool = tools
         .iter()
         .find(|t| t["name"] == "wordx_format_apply")

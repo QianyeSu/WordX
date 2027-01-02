@@ -3,9 +3,9 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_span::{
-    DocumentProtectionInfo, DocumentProtectionSpec, ProtectionMode, clear_document_protection,
-    generate_agile_password_hash, parse_document_protection, parse_document_protection_with_hash,
-    set_document_protection, verify_agile_password_hash,
+    DocumentProtectionHash, DocumentProtectionInfo, DocumentProtectionSpec, ProtectionMode,
+    clear_document_protection, generate_agile_password_hash, parse_document_protection,
+    parse_document_protection_with_hash, set_document_protection, verify_agile_password_hash,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -24,6 +24,8 @@ pub struct ProtectSetResult {
     pub password_protected: bool,
     pub track_revisions_enabled: bool,
     pub settings_part_created: bool,
+    pub current_password_verified: bool,
+    pub force_bypassed: bool,
 }
 
 /// Result of applying `protect clear` to an open [`DocxPackage`].
@@ -52,6 +54,35 @@ struct ProtectClearCliReport {
     destination: Option<String>,
 }
 
+/// Verifies permission to modify or clear an existing password-protected `<w:documentProtection>`.
+/// Returns `(password_verified, force_bypassed)`.
+fn verify_existing_protection(
+    info: &DocumentProtectionInfo,
+    hash_opt: Option<&DocumentProtectionHash>,
+    password: Option<&str>,
+    force: bool,
+    password_flag_hint: &str,
+) -> Result<(bool, bool), String> {
+    if !info.password_protected {
+        return Ok((false, false));
+    }
+    if force {
+        return Ok((false, true));
+    }
+    let Some(pw) = password else {
+        return Err(format!(
+            "document is password-protected; supply {password_flag_hint} to verify, or pass --force (force=true) to bypass password verification"
+        ));
+    };
+    let params = hash_opt
+        .ok_or_else(|| "missing password hash metadata on <w:documentProtection>".to_string())?;
+    let matched = verify_agile_password_hash(pw, params)?;
+    if !matched {
+        return Err("incorrect password for document protection".to_string());
+    }
+    Ok((true, false))
+}
+
 /// Inspects `<w:documentProtection>` in `word/settings.xml` of `pkg`.
 pub fn apply_protect_get(pkg: &DocxPackage) -> DocumentProtectionInfo {
     let settings_xml = pkg.read_part_string(SETTINGS_PART).ok();
@@ -60,11 +91,15 @@ pub fn apply_protect_get(pkg: &DocxPackage) -> DocumentProtectionInfo {
 
 /// Sets or updates `<w:documentProtection>` in `word/settings.xml` of `pkg`, registering the
 /// settings part when newly created and enabling `<w:trackRevisions/>` for `trackedChanges`.
+/// When the document already has a password-protected `<w:documentProtection>`, requires either
+/// `current_password` verification or `force == true`.
 pub fn apply_protect_set_pkg(
     pkg: &mut DocxPackage,
     mode_raw: &str,
     password: Option<&str>,
+    current_password: Option<&str>,
     formatting: bool,
+    force: bool,
 ) -> Result<ProtectSetResult, String> {
     let mode = ProtectionMode::parse_flexible(mode_raw)?;
     if mode == ProtectionMode::None && !formatting {
@@ -74,13 +109,22 @@ pub fn apply_protect_set_pkg(
         );
     }
 
+    let existing_settings = pkg.read_part_string(SETTINGS_PART).ok();
+    let settings_part_created = existing_settings.is_none();
+    let (existing_info, existing_hash_opt) =
+        parse_document_protection_with_hash(existing_settings.as_deref());
+    let (current_password_verified, force_bypassed) = verify_existing_protection(
+        &existing_info,
+        existing_hash_opt.as_ref(),
+        current_password,
+        force,
+        "--current-password (or current_password in MCP)",
+    )?;
+
     let password_hash = match password {
         Some(pw) => Some(generate_agile_password_hash(pw)?),
         None => None,
     };
-
-    let existing_settings = pkg.read_part_string(SETTINGS_PART).ok();
-    let settings_part_created = existing_settings.is_none();
 
     let spec = DocumentProtectionSpec {
         mode,
@@ -102,6 +146,8 @@ pub fn apply_protect_set_pkg(
         password_protected: info.password_protected,
         track_revisions_enabled,
         settings_part_created,
+        current_password_verified,
+        force_bypassed,
     })
 }
 
@@ -125,28 +171,13 @@ pub fn apply_protect_clear_pkg(
         });
     }
 
-    let mut password_verified = false;
-    let mut force_bypassed = false;
-
-    if info.password_protected {
-        if force {
-            force_bypassed = true;
-        } else if let Some(pw) = password {
-            let params = hash_opt.as_ref().ok_or_else(|| {
-                "missing password hash metadata on <w:documentProtection>".to_string()
-            })?;
-            let matched = verify_agile_password_hash(pw, params)?;
-            if !matched {
-                return Err("incorrect password for document protection".to_string());
-            }
-            password_verified = true;
-        } else {
-            return Err(
-                "document is password-protected; supply --password (or password in MCP) to verify, or pass --force (force=true) to bypass password verification"
-                    .to_string(),
-            );
-        }
-    }
+    let (password_verified, force_bypassed) = verify_existing_protection(
+        &info,
+        hash_opt.as_ref(),
+        password,
+        force,
+        "--password (or password in MCP)",
+    )?;
 
     let cleared_xml =
         clear_document_protection(existing_settings.as_deref()).map_err(|e| e.to_string())?;
@@ -192,14 +223,23 @@ pub fn cmd_protect_set(
     output: Option<&Path>,
     mode: &str,
     password: Option<&str>,
+    current_password: Option<&str>,
     formatting: bool,
+    force: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let res = apply_protect_set_pkg(&mut pkg, mode, password, formatting)?;
+    let res = apply_protect_set_pkg(
+        &mut pkg,
+        mode,
+        password,
+        current_password,
+        formatting,
+        force,
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
     let out = ProtectSetCliReport {
         result: res,

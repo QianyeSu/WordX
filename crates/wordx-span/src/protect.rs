@@ -12,7 +12,7 @@ pub const DEFAULT_AGILE_SPIN_COUNT: u32 = 100_000;
 /// Default random salt length in bytes (16 bytes / 128 bits).
 pub const DEFAULT_AGILE_SALT_LEN: usize = 16;
 /// Upper bound on `cryptSpinCount` accepted during password verification to prevent CPU DoS.
-const MAX_VERIFY_SPIN_COUNT: u32 = 10_000_000;
+const MAX_VERIFY_SPIN_COUNT: u32 = 2_000_000;
 
 /// Generated OOXML Agile password hash parameters for `<w:documentProtection>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,5 +597,18 @@ mod tests {
         };
         assert!(verify_agile_password_hash("密码-αβγ", &params).unwrap());
         assert!(!verify_agile_password_hash("密码-αβδ", &params).unwrap());
+    }
+
+    #[test]
+    fn verify_agile_password_hash_rejects_excessive_spin_count() {
+        let params = DocumentProtectionHash {
+            crypt_algorithm_sid: Some(CRYPT_ALG_SID_SHA512),
+            crypt_spin_count: Some(MAX_VERIFY_SPIN_COUNT + 1),
+            hash_b64: Some(encode_base64(&[0u8; 64])),
+            salt_b64: Some(encode_base64(&[0u8; 16])),
+        };
+        let err = verify_agile_password_hash("any-password", &params).unwrap_err();
+        assert!(err.contains("exceeds safety limit"));
+        assert!(!err.contains("any-password"));
     }
 }

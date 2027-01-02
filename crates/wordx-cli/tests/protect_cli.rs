@@ -1,46 +1,18 @@
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx, sha256_file_hex};
-
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 fn wordx_bin() -> &'static str {
     env!("CARGO_BIN_EXE_wordx")
 }
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_protect_cli_{tag}_{}_{}",
-            std::process::id(),
-            id
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "isolated test-fixture directory cleanup"
-    )]
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn cli_protect_get_set_clear_modes_password_force_dry_run_if_match_and_validate() {
-    let tmp = TempDir::new("e2e");
-    let doc = tmp.0.join("draft.docx");
+    let tmp = common::TempDirGuard::create_unique("protect_cli_e2e");
+    let doc = tmp.join("draft.docx");
     create_new_docx(&doc, &NewDocOptions::default()).expect("create minimal docx");
 
     // 1. Remove word/settings.xml explicitly to test creating & registering it from scratch
@@ -76,7 +48,7 @@ fn cli_protect_get_set_clear_modes_password_force_dry_run_if_match_and_validate(
         ("forms", "forms"),
         ("tracked-changes", "trackedChanges"),
     ] {
-        let out_file = tmp.0.join(format!("out_{cli_mode}.docx"));
+        let out_file = tmp.join(format!("out_{cli_mode}.docx"));
         let mut args = vec![
             "protect",
             "set",
@@ -149,8 +121,96 @@ fn cli_protect_get_set_clear_modes_password_force_dry_run_if_match_and_validate(
         }
     }
 
-    // 4. Password verification on clear: missing -> fails; wrong -> fails (never echoed); matching -> ok
-    let locked = tmp.0.join("out_tracked-changes.docx");
+    // 4. Guard overwriting an existing password-protected document:
+    //    missing current password -> fails; wrong current password -> fails (never echoed);
+    //    matching --current-password -> succeeds; --force -> succeeds.
+    let locked = tmp.join("out_tracked-changes.docx");
+    let overwrite_no_pw = Command::new(wordx_bin())
+        .args([
+            "protect",
+            "set",
+            locked.to_str().unwrap(),
+            "--mode",
+            "comments",
+            "--json",
+        ])
+        .output()
+        .expect("run set overwrite without current password");
+    assert!(!overwrite_no_pw.status.success());
+
+    let overwrite_wrong_pw = Command::new(wordx_bin())
+        .args([
+            "protect",
+            "set",
+            locked.to_str().unwrap(),
+            "--mode",
+            "comments",
+            "--current-password",
+            wrong_secret,
+            "--json",
+        ])
+        .output()
+        .expect("run set overwrite wrong current password");
+    assert!(!overwrite_wrong_pw.status.success());
+    assert!(!String::from_utf8_lossy(&overwrite_wrong_pw.stderr).contains(wrong_secret));
+    assert!(!String::from_utf8_lossy(&overwrite_wrong_pw.stdout).contains(wrong_secret));
+
+    let rotated_secret = "Rotated-Lock-2027!";
+    let rotated_out = tmp.join("rotated.docx");
+    let overwrite_with_pw = Command::new(wordx_bin())
+        .args([
+            "protect",
+            "set",
+            locked.to_str().unwrap(),
+            "--mode",
+            "comments",
+            "--current-password",
+            secret,
+            "--password",
+            rotated_secret,
+            "-o",
+            rotated_out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run set overwrite with matching current password");
+    assert!(
+        overwrite_with_pw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overwrite_with_pw.stderr)
+    );
+    let ow_json: Value =
+        serde_json::from_slice(&overwrite_with_pw.stdout).expect("parse overwrite json");
+    assert_eq!(ow_json["mode"], "comments");
+    assert_eq!(ow_json["current_password_verified"], true);
+    assert_eq!(ow_json["force_bypassed"], false);
+    assert_eq!(ow_json["password_protected"], true);
+
+    let overwrite_with_force = Command::new(wordx_bin())
+        .args([
+            "protect",
+            "set",
+            rotated_out.to_str().unwrap(),
+            "--mode",
+            "read-only",
+            "--force",
+            "--json",
+        ])
+        .output()
+        .expect("run set overwrite with force");
+    assert!(
+        overwrite_with_force.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overwrite_with_force.stderr)
+    );
+    let ow_force_json: Value =
+        serde_json::from_slice(&overwrite_with_force.stdout).expect("parse force overwrite json");
+    assert_eq!(ow_force_json["mode"], "readOnly");
+    assert_eq!(ow_force_json["current_password_verified"], false);
+    assert_eq!(ow_force_json["force_bypassed"], true);
+    assert_eq!(ow_force_json["password_protected"], false);
+
+    // 5. Password verification on clear: missing -> fails; wrong -> fails (never echoed); matching -> ok
     let clear_no_pw = Command::new(wordx_bin())
         .args(["protect", "clear", locked.to_str().unwrap(), "--json"])
         .output()
