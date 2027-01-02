@@ -1760,12 +1760,12 @@ impl DocxPackage {
                 Vec::with_capacity(index.original_order.len() + self.modified_parts.len());
             let mut seen = HashSet::with_capacity(index.original_order.len());
             for name in &index.original_order {
-                if !self.removed_parts.contains(name) && seen.insert(name.clone()) {
+                if !self.removed_parts.contains(name) && seen.insert(name.as_str()) {
                     names.push(name.clone());
                 }
             }
             for name in self.modified_parts.keys() {
-                if !self.removed_parts.contains(name) && seen.insert(name.clone()) {
+                if !self.removed_parts.contains(name) && seen.insert(name.as_str()) {
                     names.push(name.clone());
                 }
             }
@@ -1850,9 +1850,11 @@ impl DocxPackage {
         decode_xml_bytes_to_string(&norm, bytes)
     }
 
-    /// Reads raw bytes for multiple parts under a single underlying `ZipArchive` open,
-    /// reflecting in-memory edits and silently skipping absent or removed parts.
-    pub fn read_parts_batch(&self, names: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
+    fn read_parts_batch_inner(
+        &self,
+        names: &[&str],
+        max_prefix_bytes: Option<usize>,
+    ) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
         let mut out = BTreeMap::new();
         let mut seen = HashSet::with_capacity(names.len());
         let mut archive_names: Vec<String> = Vec::new();
@@ -1863,7 +1865,11 @@ impl DocxPackage {
                 continue;
             }
             if let Some(bytes) = self.modified_parts.get(&norm) {
-                out.insert(norm, bytes.clone());
+                let payload = match max_prefix_bytes {
+                    Some(max_bytes) => bytes[..bytes.len().min(max_bytes)].to_vec(),
+                    None => bytes.clone(),
+                };
+                out.insert(norm, payload);
             } else {
                 archive_names.push(norm);
             }
@@ -1879,7 +1885,7 @@ impl DocxPackage {
                             index,
                             &self.limits,
                             &archive_names,
-                            None,
+                            max_prefix_bytes,
                             &mut out,
                         )
                     })?;
@@ -1896,7 +1902,7 @@ impl DocxPackage {
                                 ar,
                                 &from_archive,
                                 self.limits.max_part_bytes,
-                                None,
+                                max_prefix_bytes,
                                 false,
                             )? {
                                 out.extend(staged);
@@ -1911,6 +1917,12 @@ impl DocxPackage {
         Ok(out)
     }
 
+    /// Reads raw bytes for multiple parts under a single underlying `ZipArchive` open,
+    /// reflecting in-memory edits and silently skipping absent or removed parts.
+    pub fn read_parts_batch(&self, names: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
+        self.read_parts_batch_inner(names, None)
+    }
+
     /// Reads up to `max_bytes` leading bytes for each requested part in one archive pass,
     /// avoiding full decompression of large media blobs.
     pub fn read_part_prefixes_batch(
@@ -1918,62 +1930,7 @@ impl DocxPackage {
         names: &[&str],
         max_bytes: usize,
     ) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
-        let mut out = BTreeMap::new();
-        let mut seen = HashSet::with_capacity(names.len());
-        let mut archive_names: Vec<String> = Vec::new();
-
-        for raw in names {
-            let norm = validate_part_name(raw)?;
-            if !seen.insert(norm.clone()) || self.removed_parts.contains(&norm) {
-                continue;
-            }
-            if let Some(bytes) = self.modified_parts.get(&norm) {
-                out.insert(norm, bytes[..bytes.len().min(max_bytes)].to_vec());
-            } else {
-                archive_names.push(norm);
-            }
-        }
-
-        if !archive_names.is_empty() {
-            match &self.source {
-                PackageSource::File { path, archive } => {
-                    PackageSource::with_file_archive(path, archive, &self.limits, |ar, index| {
-                        read_file_entries_verified(
-                            path,
-                            ar,
-                            index,
-                            &self.limits,
-                            &archive_names,
-                            Some(max_bytes),
-                            &mut out,
-                        )
-                    })?;
-                }
-                PackageSource::Bytes {
-                    bytes,
-                    archive,
-                    index,
-                } => {
-                    let from_archive = collect_archive_targets(index, &archive_names);
-                    if !from_archive.is_empty() {
-                        PackageSource::with_bytes_archive(bytes, archive, |ar| {
-                            if let Some(staged) = read_entries_from_archive_checked(
-                                ar,
-                                &from_archive,
-                                self.limits.max_part_bytes,
-                                Some(max_bytes),
-                                false,
-                            )? {
-                                out.extend(staged);
-                            }
-                            Ok(())
-                        })?;
-                    }
-                }
-            }
-        }
-
-        Ok(out)
+        self.read_parts_batch_inner(names, Some(max_bytes))
     }
 
     /// Reads UTF-8 XML/text content for multiple parts under a single underlying `ZipArchive` open,
