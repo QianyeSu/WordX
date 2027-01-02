@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -105,9 +105,10 @@ where
 
     if !opts.comments_only {
         let mut splice_ctx = build_splice_context(into_pkg, from_pkg, &into_doc_xml, &into_idx)?;
+        let into_containment = TextboxContainmentIndex::build(&into_idx.paragraphs);
         let mut doc_patches = PatchSet::new();
         let mut applied_ops: Vec<(ByteSpan, usize)> = Vec::new();
-        let mut scheduled_outer_spans: Vec<ByteSpan> = Vec::new();
+        let mut scheduled_outer_indices: HashSet<usize> = HashSet::new();
         let mut replaced_outer_pairs: Vec<(usize, usize)> = Vec::new();
 
         let mut pair_states: Vec<Option<(usize, usize, bool, bool)>> =
@@ -139,20 +140,19 @@ where
             let from_p = &from_idx.paragraphs[f_i];
 
             if into_p.in_textbox
-                && scheduled_outer_spans
+                && into_containment
+                    .enclosing_outers(into_p.index)
                     .iter()
-                    .any(|outer| into_p.span.start >= outer.start && into_p.span.end <= outer.end)
+                    .any(|outer_idx| scheduled_outer_indices.contains(outer_idx))
             {
                 continue;
             }
 
             let descendant_into_changed = !into_p.in_textbox
-                && into_idx.paragraphs.iter().any(|child| {
-                    child.in_textbox
-                        && child.span.start >= into_p.span.start
-                        && child.span.end <= into_p.span.end
-                        && into_para_modified[child.index]
-                });
+                && into_containment
+                    .inners(into_p.index)
+                    .iter()
+                    .any(|&child_idx| into_para_modified[child_idx]);
 
             if into_changed || descendant_into_changed {
                 let from_p_xml = from_p.span.slice(&from_doc_xml);
@@ -170,7 +170,7 @@ where
                     reanchor_cids.insert(cid);
                 }
                 if !into_p.in_textbox {
-                    scheduled_outer_spans.push(into_p.span);
+                    scheduled_outer_indices.insert(into_p.index);
                     replaced_outer_pairs.push((into_p.index, from_p.index));
                 }
                 splice_targets.push((i_i, f_i));
@@ -218,61 +218,15 @@ where
                 &applied_ops,
                 root_shift,
             );
-            for (orig_outer_i, f_outer_i) in replaced_outer_pairs {
-                if let Some(&post_outer_i) = orig_to_post.get(&orig_outer_i) {
-                    let orig_outer_span = into_idx.paragraphs[orig_outer_i].span;
-                    let f_outer_span = from_idx.paragraphs[f_outer_i].span;
-                    let p_outer_span = post_idx.paragraphs[post_outer_i].span;
-                    let orig_inners: Vec<&ParagraphSpan> = into_idx
-                        .paragraphs
-                        .iter()
-                        .filter(|p| {
-                            p.in_textbox
-                                && p.span.start >= orig_outer_span.start
-                                && p.span.end <= orig_outer_span.end
-                        })
-                        .collect();
-                    let f_inners: Vec<usize> = from_idx
-                        .paragraphs
-                        .iter()
-                        .filter(|p| {
-                            p.in_textbox
-                                && p.span.start >= f_outer_span.start
-                                && p.span.end <= f_outer_span.end
-                        })
-                        .map(|p| p.index)
-                        .collect();
-                    let p_inners: Vec<&ParagraphSpan> = post_idx
-                        .paragraphs
-                        .iter()
-                        .filter(|p| {
-                            p.in_textbox
-                                && p.span.start >= p_outer_span.start
-                                && p.span.end <= p_outer_span.end
-                        })
-                        .collect();
-                    for (pos, orig_in) in orig_inners.iter().enumerate() {
-                        let mapped = norm_para_id(orig_in.para_id.as_deref())
-                            .and_then(|pid| {
-                                p_inners
-                                    .iter()
-                                    .find(|pp| {
-                                        norm_para_id(pp.para_id.as_deref()) == Some(pid.clone())
-                                    })
-                                    .map(|pp| pp.index)
-                            })
-                            .or_else(|| {
-                                (!p_inners.is_empty())
-                                    .then(|| p_inners[pos.min(p_inners.len() - 1)].index)
-                            })
-                            .unwrap_or(post_outer_i);
-                        orig_to_post.insert(orig_in.index, mapped);
-                    }
-                    for (f_in, p_in) in f_inners.into_iter().zip(p_inners.iter().map(|p| p.index)) {
-                        from_to_into_para.insert(f_in, p_in);
-                    }
-                }
-            }
+            remap_replaced_outer_textboxes(
+                &replaced_outer_pairs,
+                &into_idx.paragraphs,
+                &from_idx.paragraphs,
+                &post_idx.paragraphs,
+                &into_containment,
+                &mut orig_to_post,
+                &mut from_to_into_para,
+            );
             for (_, v) in &mut from_to_into_para {
                 if let Some(&mapped) = orig_to_post.get(v) {
                     *v = mapped;
@@ -327,78 +281,257 @@ fn norm_text_fp(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[derive(Debug, Default)]
+struct TextboxContainmentIndex {
+    has_textboxes: bool,
+    outer_to_inners: HashMap<usize, Vec<usize>>,
+    inner_to_outers: HashMap<usize, Vec<usize>>,
+}
+
+impl TextboxContainmentIndex {
+    fn build(paragraphs: &[ParagraphSpan]) -> Self {
+        let mut index = Self::default();
+        let mut open_outers: Vec<(usize, ByteSpan)> = Vec::new();
+        for p in paragraphs {
+            while let Some(&(_, outer_span)) = open_outers.last() {
+                if p.span.start >= outer_span.end {
+                    open_outers.pop();
+                } else {
+                    break;
+                }
+            }
+            if !p.in_textbox {
+                open_outers.push((p.index, p.span));
+            } else {
+                index.has_textboxes = true;
+                for &(outer_idx, outer_span) in &open_outers {
+                    if p.span.start >= outer_span.start && p.span.end <= outer_span.end {
+                        index
+                            .outer_to_inners
+                            .entry(outer_idx)
+                            .or_default()
+                            .push(p.index);
+                        index
+                            .inner_to_outers
+                            .entry(p.index)
+                            .or_default()
+                            .push(outer_idx);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn has_textboxes(&self) -> bool {
+        self.has_textboxes
+    }
+
+    fn inners(&self, outer_idx: usize) -> &[usize] {
+        self.outer_to_inners
+            .get(&outer_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn enclosing_outers(&self, inner_idx: usize) -> &[usize] {
+        self.inner_to_outers
+            .get(&inner_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn remap_replaced_outer_textboxes(
+    replaced_outer_pairs: &[(usize, usize)],
+    into_paragraphs: &[ParagraphSpan],
+    from_paragraphs: &[ParagraphSpan],
+    post_paragraphs: &[ParagraphSpan],
+    into_containment: &TextboxContainmentIndex,
+    orig_to_post: &mut HashMap<usize, usize>,
+    from_to_into_para: &mut HashMap<usize, usize>,
+) {
+    if replaced_outer_pairs.is_empty() {
+        return;
+    }
+    let from_containment = TextboxContainmentIndex::build(from_paragraphs);
+    let post_containment = TextboxContainmentIndex::build(post_paragraphs);
+    if !into_containment.has_textboxes()
+        && !from_containment.has_textboxes()
+        && !post_containment.has_textboxes()
+    {
+        return;
+    }
+    for &(orig_outer_i, f_outer_i) in replaced_outer_pairs {
+        let Some(&post_outer_i) = orig_to_post.get(&orig_outer_i) else {
+            continue;
+        };
+        let orig_inners = into_containment.inners(orig_outer_i);
+        let f_inners = from_containment.inners(f_outer_i);
+        let p_inners = post_containment.inners(post_outer_i);
+        if !orig_inners.is_empty() {
+            let mut p_inners_by_pid: HashMap<String, usize> =
+                HashMap::with_capacity(p_inners.len());
+            for &p_in_idx in p_inners {
+                if let Some(pid) = norm_para_id(post_paragraphs[p_in_idx].para_id.as_deref()) {
+                    p_inners_by_pid.entry(pid).or_insert(p_in_idx);
+                }
+            }
+            for (pos, &orig_in_idx) in orig_inners.iter().enumerate() {
+                let mapped = norm_para_id(into_paragraphs[orig_in_idx].para_id.as_deref())
+                    .and_then(|pid| p_inners_by_pid.get(&pid).copied())
+                    .or_else(|| {
+                        (!p_inners.is_empty()).then(|| p_inners[pos.min(p_inners.len() - 1)])
+                    })
+                    .unwrap_or(post_outer_i);
+                orig_to_post.insert(orig_in_idx, mapped);
+            }
+        }
+        for (&f_in, &p_in) in f_inners.iter().zip(p_inners.iter()) {
+            from_to_into_para.insert(f_in, p_in);
+        }
+    }
+}
+
+fn nearest_in_set(set: &BTreeSet<usize>, b_i: usize) -> Option<usize> {
+    let pred = set.range(..=b_i).next_back().copied();
+    let succ = set.range(b_i..).next().copied();
+    match (pred, succ) {
+        (Some(p), Some(s)) => {
+            if (b_i.abs_diff(p), p) <= (b_i.abs_diff(s), s) {
+                Some(p)
+            } else {
+                Some(s)
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+fn remove_from_fp_index(
+    index: &mut HashMap<(bool, String), BTreeSet<usize>>,
+    key: (bool, String),
+    t_i: usize,
+) {
+    if let std::collections::hash_map::Entry::Occupied(mut entry) = index.entry(key) {
+        entry.get_mut().remove(&t_i);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+    }
+}
+
 fn align_base_to_target(base: &[ParagraphSpan], target: &[ParagraphSpan]) -> Vec<Option<usize>> {
     let mut map: Vec<Option<usize>> = vec![None; base.len()];
     let mut used_target = vec![false; target.len()];
+    let mut matched_count = 0usize;
 
     // Pass 1: primary alignment by w14:paraId (case-insensitive) within matching story scope.
+    let mut target_by_pid: HashMap<(bool, String), VecDeque<usize>> =
+        HashMap::with_capacity(target.len());
+    for (t_i, tp) in target.iter().enumerate() {
+        if let Some(t_pid) = norm_para_id(tp.para_id.as_deref()) {
+            target_by_pid
+                .entry((tp.in_textbox, t_pid))
+                .or_default()
+                .push_back(t_i);
+        }
+    }
+
     for (b_i, bp) in base.iter().enumerate() {
         let Some(b_pid) = norm_para_id(bp.para_id.as_deref()) else {
             continue;
         };
-        if let Some(t_i) = target.iter().enumerate().find_map(|(idx, tp)| {
-            if !used_target[idx]
-                && tp.in_textbox == bp.in_textbox
-                && norm_para_id(tp.para_id.as_deref()).as_deref() == Some(&b_pid)
-            {
-                Some(idx)
-            } else {
-                None
-            }
-        }) {
+        if let Some(queue) = target_by_pid.get_mut(&(bp.in_textbox, b_pid))
+            && let Some(t_i) = queue.pop_front()
+        {
             map[b_i] = Some(t_i);
             used_target[t_i] = true;
+            matched_count += 1;
         }
     }
 
     // Pass 2: fallback by normalized final/original text fingerprint when paraId differs or is absent.
-    let target_fps: Vec<(String, String)> = target
-        .iter()
-        .map(|tp| {
-            (
-                norm_text_fp(&tp.final_text),
-                norm_text_fp(&tp.original_text),
-            )
-        })
-        .collect();
+    if matched_count < base.len() && matched_count < target.len() {
+        let remaining = target.len() - matched_count;
+        let mut by_final: HashMap<(bool, String), BTreeSet<usize>> =
+            HashMap::with_capacity(remaining);
+        let mut by_orig: HashMap<(bool, String), BTreeSet<usize>> =
+            HashMap::with_capacity(remaining);
+        let mut target_fps: Vec<Option<(String, String)>> = vec![None; target.len()];
 
-    for (b_i, bp) in base.iter().enumerate() {
-        if map[b_i].is_some() {
-            continue;
-        }
-        let b_final = norm_text_fp(&bp.final_text);
-        let b_orig = norm_text_fp(&bp.original_text);
-        if b_final.is_empty() && b_orig.is_empty() {
-            continue;
-        }
-
-        let mut best: Option<(u8, usize, usize)> = None;
-        for (t_i, (t_final, t_orig)) in target_fps.iter().enumerate() {
-            if used_target[t_i] || bp.in_textbox != target[t_i].in_textbox {
+        for (t_i, tp) in target.iter().enumerate() {
+            if used_target[t_i] {
                 continue;
             }
-            let tier = if !b_final.is_empty() && *t_final == b_final {
-                Some(0u8)
-            } else if !b_final.is_empty() && *t_orig == b_final {
-                Some(1u8)
-            } else if !b_orig.is_empty() && *t_final == b_orig {
-                Some(2u8)
-            } else if !b_orig.is_empty() && *t_orig == b_orig {
-                Some(3u8)
-            } else {
-                None
-            };
-            if let Some(tier_rank) = tier {
-                let dist = b_i.abs_diff(t_i);
-                let cand = (tier_rank, dist, t_i);
-                if best.is_none_or(|cur| cand < cur) {
-                    best = Some(cand);
+            let t_final = norm_text_fp(&tp.final_text);
+            let t_orig = norm_text_fp(&tp.original_text);
+            if !t_final.is_empty() {
+                by_final
+                    .entry((tp.in_textbox, t_final.clone()))
+                    .or_default()
+                    .insert(t_i);
+            }
+            if !t_orig.is_empty() {
+                by_orig
+                    .entry((tp.in_textbox, t_orig.clone()))
+                    .or_default()
+                    .insert(t_i);
+            }
+            target_fps[t_i] = Some((t_final, t_orig));
+        }
+
+        for (b_i, bp) in base.iter().enumerate() {
+            if map[b_i].is_some() {
+                continue;
+            }
+            let b_final = norm_text_fp(&bp.final_text);
+            let b_orig = norm_text_fp(&bp.original_text);
+            if b_final.is_empty() && b_orig.is_empty() {
+                continue;
+            }
+
+            let key_final = (bp.in_textbox, b_final);
+            let key_orig = (bp.in_textbox, b_orig);
+
+            let matched_t_i = (!key_final.1.is_empty())
+                .then(|| {
+                    by_final
+                        .get(&key_final)
+                        .and_then(|s| nearest_in_set(s, b_i))
+                })
+                .flatten()
+                .or_else(|| {
+                    (!key_final.1.is_empty())
+                        .then(|| by_orig.get(&key_final).and_then(|s| nearest_in_set(s, b_i)))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!key_orig.1.is_empty())
+                        .then(|| by_final.get(&key_orig).and_then(|s| nearest_in_set(s, b_i)))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!key_orig.1.is_empty())
+                        .then(|| by_orig.get(&key_orig).and_then(|s| nearest_in_set(s, b_i)))
+                        .flatten()
+                });
+
+            if let Some(t_i) = matched_t_i {
+                map[b_i] = Some(t_i);
+                used_target[t_i] = true;
+                if let Some((t_final, t_orig)) = target_fps[t_i].take() {
+                    let in_tb = target[t_i].in_textbox;
+                    if !t_final.is_empty() {
+                        remove_from_fp_index(&mut by_final, (in_tb, t_final), t_i);
+                    }
+                    if !t_orig.is_empty() {
+                        remove_from_fp_index(&mut by_orig, (in_tb, t_orig), t_i);
+                    }
                 }
             }
-        }
-        if let Some((_, _, t_i)) = best {
-            map[b_i] = Some(t_i);
-            used_target[t_i] = true;
         }
     }
 
@@ -1930,5 +2063,453 @@ mod tests {
         let multi = build_comment_runs_xml("Line A\r\nLine B\r");
         assert!(!multi.contains('\r'));
         assert!(multi.contains("<w:t>Line A</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Line B</w:t>"));
+    }
+
+    fn wrap_textbox_doc(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>{body}</w:body></w:document>"#
+        )
+    }
+
+    fn build_plain_manuscript_workload(
+        total_paras: usize,
+        edited_paras: usize,
+    ) -> (MemPkg, MemPkg, MemPkg) {
+        let mut base_body = String::with_capacity(total_paras * 96);
+        let mut into_body = String::with_capacity(total_paras * 96);
+        let mut from_body = String::with_capacity(total_paras * 140);
+        let stride = (total_paras / edited_paras.max(1)).max(1);
+        let mut rev_id = 1usize;
+        let mut edited = 0usize;
+
+        for i in 0..total_paras {
+            let pid = format!("{:08X}", i + 1);
+            let base_p = format!(
+                r#"<w:p w14:paraId="{pid}"><w:r><w:t>Paragraph {i} baseline prose.</w:t></w:r></w:p>"#
+            );
+            base_body.push_str(&base_p);
+            into_body.push_str(&base_p);
+            if edited < edited_paras && i % stride == 0 {
+                from_body.push_str(&format!(
+                    r#"<w:p w14:paraId="{pid}"><w:r><w:t xml:space="preserve">Paragraph {i} </w:t></w:r><w:ins w:id="{rev_id}" w:author="Coauthor" w:date="2026-12-01T00:00:00Z"><w:r><w:t>revised </w:t></w:r></w:ins><w:r><w:t>baseline prose.</w:t></w:r></w:p>"#
+                ));
+                rev_id += 1;
+                edited += 1;
+            } else {
+                from_body.push_str(&base_p);
+            }
+        }
+
+        let base_doc = wrap_doc(&base_body);
+        let into_doc = wrap_doc(&into_body);
+        let from_doc = wrap_doc(&from_body);
+        (
+            MemPkg::with_xml(&[("word/document.xml", &base_doc)]),
+            MemPkg::with_xml(&[
+                ("word/document.xml", &into_doc),
+                ("[Content_Types].xml", CT_MIN),
+                ("word/_rels/document.xml.rels", RELS_MIN),
+            ]),
+            MemPkg::with_xml(&[("word/document.xml", &from_doc)]),
+        )
+    }
+
+    fn build_textbox_manuscript_workload(
+        total_paras: usize,
+        outer_with_txbx: usize,
+        txbx_per_outer: usize,
+        edited_paras: usize,
+    ) -> (MemPkg, MemPkg, MemPkg) {
+        let plain_paras = total_paras.saturating_sub(outer_with_txbx * (1 + txbx_per_outer));
+        let mut base_body = String::with_capacity(total_paras * 140);
+        let mut into_body = String::with_capacity(total_paras * 140);
+        let mut from_body = String::with_capacity(total_paras * 180);
+        let mut next_pid = 1usize;
+        let mut rev_id = 1usize;
+        let mut edited = 0usize;
+
+        // Edit half of the outer-with-textbox paragraphs (exercising outer splice + post-splice
+        // textbox remapping) and remaining edits across plain paragraphs.
+        let edit_outers = (outer_with_txbx / 2).min(edited_paras);
+        for o in 0..outer_with_txbx {
+            let outer_pid = format!("{next_pid:08X}");
+            next_pid += 1;
+            let mut inner_xml = String::new();
+            for k in 0..txbx_per_outer {
+                let in_pid = format!("{next_pid:08X}");
+                next_pid += 1;
+                inner_xml.push_str(&format!(
+                    r#"<w:p w14:paraId="{in_pid}"><w:r><w:t>Figure {o} note {k}.</w:t></w:r></w:p>"#
+                ));
+            }
+            let base_outer = format!(
+                r#"<w:p w14:paraId="{outer_pid}"><w:r><w:t>Figure {o} caption.</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="{}" name="Txbx{o}"/><wps:wsp><wps:txbx><w:txbxContent>{inner_xml}</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+                o + 1
+            );
+            base_body.push_str(&base_outer);
+            into_body.push_str(&base_outer);
+            if o < edit_outers {
+                from_body.push_str(&format!(
+                    r#"<w:p w14:paraId="{outer_pid}"><w:r><w:t xml:space="preserve">Figure {o} </w:t></w:r><w:ins w:id="{rev_id}" w:author="Coauthor" w:date="2026-12-01T00:00:00Z"><w:r><w:t>updated </w:t></w:r></w:ins><w:r><w:t>caption.</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="{}" name="Txbx{o}"/><wps:wsp><wps:txbx><w:txbxContent>{inner_xml}</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+                    o + 1
+                ));
+                rev_id += 1;
+                edited += 1;
+            } else {
+                from_body.push_str(&base_outer);
+            }
+        }
+
+        let remaining_edits = edited_paras.saturating_sub(edited);
+        let stride = (plain_paras / remaining_edits.max(1)).max(1);
+        for i in 0..plain_paras {
+            let pid = format!("{next_pid:08X}");
+            next_pid += 1;
+            let base_p = format!(
+                r#"<w:p w14:paraId="{pid}"><w:r><w:t>Body paragraph {i} text.</w:t></w:r></w:p>"#
+            );
+            base_body.push_str(&base_p);
+            into_body.push_str(&base_p);
+            if edited < edited_paras && i % stride == 0 {
+                from_body.push_str(&format!(
+                    r#"<w:p w14:paraId="{pid}"><w:r><w:t xml:space="preserve">Body paragraph {i} </w:t></w:r><w:ins w:id="{rev_id}" w:author="Coauthor" w:date="2026-12-01T00:00:00Z"><w:r><w:t>revised </w:t></w:r></w:ins><w:r><w:t>text.</w:t></w:r></w:p>"#
+                ));
+                rev_id += 1;
+                edited += 1;
+            } else {
+                from_body.push_str(&base_p);
+            }
+        }
+
+        let base_doc = wrap_textbox_doc(&base_body);
+        let into_doc = wrap_textbox_doc(&into_body);
+        let from_doc = wrap_textbox_doc(&from_body);
+        (
+            MemPkg::with_xml(&[("word/document.xml", &base_doc)]),
+            MemPkg::with_xml(&[
+                ("word/document.xml", &into_doc),
+                ("[Content_Types].xml", CT_MIN),
+                ("word/_rels/document.xml.rels", RELS_MIN),
+            ]),
+            MemPkg::with_xml(&[("word/document.xml", &from_doc)]),
+        )
+    }
+
+    #[test]
+    fn align_base_to_target_duplicate_para_id_matches_first_unused() {
+        let base_doc = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="abcd0001"><w:r><w:t>First dup</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="ABCD0001"><w:r><w:t>Second dup</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="abcd0001"><w:r><w:t>Third dup</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000002"><w:r><w:t>Outer</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="ABCD0001"><w:r><w:t>Inner dup</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+        let target_doc = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="ABCD0001"><w:r><w:t>Target A</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000099"><w:r><w:t>Unrelated</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="abcd0001"><w:r><w:t>Target B</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000002"><w:r><w:t>Outer</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="abcd0001"><w:r><w:t>Inner target</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+
+        let base_idx = DocumentIndex::parse(&base_doc).unwrap();
+        let target_idx = DocumentIndex::parse(&target_doc).unwrap();
+        let aligned = align_base_to_target(&base_idx.paragraphs, &target_idx.paragraphs);
+
+        // First two outer duplicates consume target indices 0 and 2 in order;
+        // third outer duplicate must NOT steal the textbox paragraph (index 4).
+        assert_eq!(aligned[0], Some(0));
+        assert_eq!(aligned[1], Some(2));
+        assert_eq!(aligned[2], None);
+        assert_eq!(aligned[3], Some(3));
+        assert_eq!(aligned[4], Some(4));
+    }
+
+    #[test]
+    fn align_base_to_target_pass2_tie_breaking_by_tier_nearest_and_lowest_index() {
+        // Test equidistant tie-breaking (lowest t_i wins) and nearest-index preference.
+        let base_doc = wrap_doc(concat!(
+            r#"<w:p w14:paraId="B0000000"><w:r><w:t>Anchor zero</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="B0000001"><w:r><w:t>Anchor one</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="B0000002"><w:r><w:t>Repeated line</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="B0000003"><w:r><w:t>Repeated line</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="B0000004"><w:r><w:t>Tier test</w:t></w:r></w:p>"#,
+        ));
+        let target_doc = wrap_doc(concat!(
+            r#"<w:p w14:paraId="T0000000"><w:r><w:t>Other zero</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="T0000001"><w:r><w:t>Repeated line</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="T0000002"><w:r><w:t>Other two</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="T0000003"><w:r><w:t>Repeated line</w:t></w:r></w:p>"#,
+            // Closer to b_i=4, matches only via original_text (Tier 1).
+            r#"<w:p w14:paraId="T0000004"><w:del w:id="1" w:author="A" w:date="2026-12-01T00:00:00Z"><w:r><w:delText>Tier test</w:delText></w:r></w:del><w:ins w:id="2" w:author="A" w:date="2026-12-01T00:00:00Z"><w:r><w:t>Changed</w:t></w:r></w:ins></w:p>"#,
+            // Farther from b_i=4, matches via final_text (Tier 0) -> must beat Tier 1.
+            r#"<w:p w14:paraId="T0000005"><w:r><w:t>Tier test</w:t></w:r></w:p>"#,
+        ));
+
+        let base_idx = DocumentIndex::parse(&base_doc).unwrap();
+        let target_idx = DocumentIndex::parse(&target_doc).unwrap();
+        let aligned = align_base_to_target(&base_idx.paragraphs, &target_idx.paragraphs);
+
+        // b_i=2 has equidistant candidates t_i=1 (dist 1) and t_i=3 (dist 1) -> lowest t_i=1 wins.
+        assert_eq!(aligned[2], Some(1));
+        // b_i=3 then gets the remaining unused candidate t_i=3.
+        assert_eq!(aligned[3], Some(3));
+        // b_i=4 prefers Tier 0 (t_i=5) over closer Tier 1 (t_i=4).
+        assert_eq!(aligned[4], Some(5));
+    }
+
+    #[test]
+    fn merge_feedback_outer_vs_textbox_conflict_and_nested_skip() {
+        // Case 1: `from` edits outer paragraph while `into` edits descendant textbox paragraph -> conflict.
+        let base_doc = wrap_textbox_doc(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer text</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:r><w:t>Inner text</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+        let into_doc = wrap_textbox_doc(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer text</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:ins w:id="1" w:author="AuthorA" w:date="2026-12-01T00:00:00Z"><w:r><w:t>Into </w:t></w:r></w:ins><w:r><w:t>Inner text</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+        let from_doc = wrap_textbox_doc(
+            r#"<w:p w14:paraId="00000001"><w:ins w:id="1" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>From </w:t></w:r></w:ins><w:r><w:t>Outer text</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:r><w:t>Inner text</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+
+        let base_pkg = MemPkg::with_xml(&[("word/document.xml", &base_doc)]);
+        let mut into_pkg = MemPkg::with_xml(&[("word/document.xml", &into_doc)]);
+        let from_pkg = MemPkg::with_xml(&[("word/document.xml", &from_doc)]);
+
+        let rep = merge_coauthor_feedback(
+            &base_pkg,
+            &mut into_pkg,
+            &from_pkg,
+            &MergeFeedbackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.merged_paragraphs, 0);
+        assert_eq!(rep.conflicts.len(), 1);
+        assert_eq!(rep.conflicts[0].para_idx, 0);
+        assert_eq!(rep.conflicts[0].para_id.as_deref(), Some("00000001"));
+
+        // Case 2: `from` edits both outer and inner while `into` edits neither -> outer spliced once,
+        // inner skipped so no overlapping patch is scheduled.
+        let from_both_doc = wrap_textbox_doc(
+            r#"<w:p w14:paraId="00000001"><w:ins w:id="1" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>From </w:t></w:r></w:ins><w:r><w:t>Outer text</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent><w:p w14:paraId="00000010"><w:ins w:id="2" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>From </w:t></w:r></w:ins><w:r><w:t>Inner text</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+        let mut into_clean = MemPkg::with_xml(&[("word/document.xml", &base_doc)]);
+        let from_both_pkg = MemPkg::with_xml(&[("word/document.xml", &from_both_doc)]);
+        let rep2 = merge_coauthor_feedback(
+            &base_pkg,
+            &mut into_clean,
+            &from_both_pkg,
+            &MergeFeedbackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep2.merged_paragraphs, 1);
+        assert!(rep2.conflicts.is_empty());
+        let merged = into_clean.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&merged).unwrap();
+        assert_eq!(idx.paragraphs[0].final_text, "From Outer text");
+        assert_eq!(idx.paragraphs[1].final_text, "From Inner text");
+    }
+
+    #[test]
+    fn merge_feedback_remaps_post_splice_textboxes_with_matching_and_fallback_para_ids() {
+        // Direct verification of `remap_replaced_outer_textboxes`:
+        // - matching paraId (case-insensitive) wins over position and preserves first duplicate
+        // - unmatched paraId falls back to clamped positional inner index
+        // - removed textbox falls back to `post_outer_i`
+        let into_xml = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer 1</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000010"><w:r><w:t>Inner match</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000011"><w:r><w:t>Inner fallback</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000002"><w:r><w:t>Outer 2</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="2" name="T2"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000020"><w:r><w:t>Removed inner</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+        let post_xml = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer 1 post</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000099"><w:r><w:t>New first</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000010"><w:r><w:t>Moved match first</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000010"><w:r><w:t>Moved match dup</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000002"><w:r><w:t>Outer 2 no txbx</w:t></w:r></w:p>"#,
+        ));
+        let into_idx = DocumentIndex::parse(&into_xml).unwrap();
+        let post_idx = DocumentIndex::parse(&post_xml).unwrap();
+        let into_containment = TextboxContainmentIndex::build(&into_idx.paragraphs);
+        let mut orig_to_post: HashMap<usize, usize> = HashMap::from([(0, 0), (3, 4)]);
+        let mut from_to_into: HashMap<usize, usize> = HashMap::new();
+
+        remap_replaced_outer_textboxes(
+            &[(0, 0), (3, 4)],
+            &into_idx.paragraphs,
+            &post_idx.paragraphs,
+            &post_idx.paragraphs,
+            &into_containment,
+            &mut orig_to_post,
+            &mut from_to_into,
+        );
+
+        // orig inner 1 (paraId 00000010) matches first post inner with 00000010 (index 2, not dup 3).
+        assert_eq!(orig_to_post.get(&1), Some(&2));
+        // orig inner 2 (pos 1, unmatched paraId 00000011) falls back to p_inners[1] (index 2).
+        assert_eq!(orig_to_post.get(&2), Some(&2));
+        // orig inner 4 under outer 3 whose textbox was removed falls back to post_outer_i (index 4).
+        assert_eq!(orig_to_post.get(&4), Some(&4));
+        // from_to_into maps f_inners -> p_inners positionally.
+        assert_eq!(from_to_into.get(&1), Some(&1));
+        assert_eq!(from_to_into.get(&2), Some(&2));
+        assert_eq!(from_to_into.get(&3), Some(&3));
+
+        // End-to-end verification through `merge_coauthor_feedback`: existing comments on inner
+        // textbox paragraphs are reanchored cleanly and imported comments land on the right inner.
+        let base_doc = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer caption</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000010"><w:r><w:t>Inner A</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000011"><w:r><w:t>Inner B</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+        let into_doc = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="00000001"><w:r><w:t>Outer caption</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000010"><w:commentRangeStart w:id="1"/><w:r><w:t>Inner A</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000011"><w:commentRangeStart w:id="2"/><w:r><w:t>Inner B</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+        let into_comments = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:comment w:id="1" w:author="AuthorA" w:date="2026-12-01T00:00:00Z" w:initials="AA"><w:p w14:paraId="11111111"><w:r><w:t>Keep on first inner</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="AuthorA" w:date="2026-12-01T00:00:00Z" w:initials="AA"><w:p w14:paraId="22222222"><w:r><w:t>Keep on second inner</w:t></w:r></w:p></w:comment></w:comments>"#;
+        let from_doc = wrap_textbox_doc(concat!(
+            r#"<w:p w14:paraId="00000001"><w:ins w:id="1" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>Updated </w:t></w:r></w:ins><w:r><w:t>Outer caption</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="1" name="T1"/><wps:wsp><wps:txbx><w:txbxContent>"#,
+            r#"<w:p w14:paraId="00000099"><w:commentRangeStart w:id="9"/><w:r><w:t>Inner A</w:t></w:r><w:commentRangeEnd w:id="9"/><w:r><w:commentReference w:id="9"/></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000011"><w:r><w:t>Inner B</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+        ));
+        let from_comments = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:comment w:id="9" w:author="AuthorB" w:date="2026-12-01T01:00:00Z" w:initials="AB"><w:p w14:paraId="33333333"><w:r><w:t>From comment on inner</w:t></w:r></w:p></w:comment></w:comments>"#;
+
+        let base_pkg = MemPkg::with_xml(&[("word/document.xml", &base_doc)]);
+        let mut into_pkg = MemPkg::with_xml(&[
+            ("word/document.xml", &into_doc),
+            ("word/comments.xml", into_comments),
+            ("[Content_Types].xml", CT_MIN),
+            ("word/_rels/document.xml.rels", RELS_MIN),
+        ]);
+        let from_pkg = MemPkg::with_xml(&[
+            ("word/document.xml", &from_doc),
+            ("word/comments.xml", from_comments),
+        ]);
+
+        let rep = merge_coauthor_feedback(
+            &base_pkg,
+            &mut into_pkg,
+            &from_pkg,
+            &MergeFeedbackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.merged_paragraphs, 1);
+        assert!(rep.conflicts.is_empty());
+        assert_eq!(rep.comments_imported, 1);
+
+        let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
+        let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
+        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
+        assert_eq!(parsed.len(), 3);
+        let c1 = parsed
+            .iter()
+            .find(|c| c.text == "Keep on first inner")
+            .unwrap();
+        assert_eq!(c1.para_idx, Some(1));
+        let c2 = parsed
+            .iter()
+            .find(|c| c.text == "Keep on second inner")
+            .unwrap();
+        assert_eq!(c2.para_idx, Some(2));
+        let c3 = parsed
+            .iter()
+            .find(|c| c.text == "From comment on inner")
+            .unwrap();
+        assert_eq!(c3.para_idx, Some(1));
+    }
+
+    #[test]
+    fn merge_feedback_scales_on_2000_paragraph_plain_and_textbox_manuscripts() {
+        let (base_plain, mut into_plain, from_plain) = build_plain_manuscript_workload(2_000, 500);
+        let rep_plain = merge_coauthor_feedback(
+            &base_plain,
+            &mut into_plain,
+            &from_plain,
+            &MergeFeedbackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_plain.merged_paragraphs, 500);
+        assert!(rep_plain.conflicts.is_empty());
+        let plain_merged = into_plain.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&plain_merged).unwrap();
+
+        let (base_txbx, mut into_txbx, from_txbx) =
+            build_textbox_manuscript_workload(2_000, 200, 5, 500);
+        let rep_txbx = merge_coauthor_feedback(
+            &base_txbx,
+            &mut into_txbx,
+            &from_txbx,
+            &MergeFeedbackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_txbx.merged_paragraphs, 500);
+        assert!(rep_txbx.conflicts.is_empty());
+        let txbx_merged = into_txbx.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&txbx_merged).unwrap();
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with cargo test -p wordx-review --release -- --ignored --nocapture"]
+    fn bench_merge_coauthor_feedback_scaling() {
+        use std::time::Instant;
+
+        let samples = 5usize;
+        for &n in &[1_000usize, 2_000, 4_000] {
+            let edits = n / 4;
+            let (base_plain, into_plain_tpl, from_plain) =
+                build_plain_manuscript_workload(n, edits);
+            let mut plain_times = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let mut into_pkg = into_plain_tpl.clone();
+                let t0 = Instant::now();
+                let rep = merge_coauthor_feedback(
+                    &base_plain,
+                    &mut into_pkg,
+                    &from_plain,
+                    &MergeFeedbackOptions::default(),
+                )
+                .unwrap();
+                plain_times.push(t0.elapsed());
+                assert_eq!(rep.merged_paragraphs, edits);
+                assert!(rep.conflicts.is_empty());
+            }
+            plain_times.sort();
+            let plain_med = plain_times[samples / 2];
+
+            let outers = n / 10;
+            let (base_txbx, into_txbx_tpl, from_txbx) =
+                build_textbox_manuscript_workload(n, outers, 5, edits);
+            let mut txbx_times = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let mut into_pkg = into_txbx_tpl.clone();
+                let t0 = Instant::now();
+                let rep = merge_coauthor_feedback(
+                    &base_txbx,
+                    &mut into_pkg,
+                    &from_txbx,
+                    &MergeFeedbackOptions::default(),
+                )
+                .unwrap();
+                txbx_times.push(t0.elapsed());
+                assert_eq!(rep.merged_paragraphs, edits);
+                assert!(rep.conflicts.is_empty());
+            }
+            txbx_times.sort();
+            let txbx_med = txbx_times[samples / 2];
+
+            eprintln!(
+                "N={n:4} edits={edits:4} | plain_median={:8.2?} | textbox_median={:8.2?}",
+                plain_med, txbx_med
+            );
+        }
     }
 }
