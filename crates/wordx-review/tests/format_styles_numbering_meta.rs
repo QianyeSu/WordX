@@ -1,16 +1,21 @@
 use wordx_review::{
-    AddListOptions, BibParaHardeningOptions, HardenBibliographyStyleOptions,
-    HardenTocStylesOptions, LineNumberStyleSpec, LineSpacingSpec, LintProfile, MetaSetSpec,
-    ParaFormatSpec, ParaScope, ParaSelector, ScopeQuery, StatsOptions, StyleImportOptions,
-    StyleSpec, TextFormatSpec, TocInsertOptions, TocKind, add_list_items_with_opts, apply_meta_set,
-    audit_font_table, clean_stray_outline_levels, clear_direct_formatting, compute_document_stats,
-    create_or_update_style, ensure_numbering_in_content_types, ensure_numbering_in_rels,
-    ensure_styles_in_content_types, ensure_styles_in_rels, format_para, format_text,
-    harden_bibliography_paragraphs_with_opts, harden_bibliography_styles, harden_toc_styles,
-    import_styles_xml, insert_toc_field_with_opts, inspect_full_metadata,
+    AddListOptions, AlignKind, BibParaHardeningOptions, FormatPreset, FormatTrackOptions,
+    HardenBibliographyStyleOptions, HardenTocStylesOptions, LineNumberStyleSpec, LineSpacingSpec,
+    LintProfile, MetaSetSpec, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ParaSelector,
+    RevisionFilter, ScopeQuery, StatsOptions, StyleImportOptions, StyleSpec, TableHAlign,
+    TablePreset, TablePropsSpec, TextFormatSpec, TocInsertOptions, TocKind, accept_revisions,
+    add_list_items_with_opts, apply_meta_set, audit_font_table, clean_stray_outline_levels,
+    clear_direct_formatting, compute_document_stats, create_or_update_style,
+    ensure_numbering_in_content_types, ensure_numbering_in_rels, ensure_styles_in_content_types,
+    ensure_styles_in_rels, format_page_with_track, format_para,
+    format_para_with_clear_tabs_tracked, format_preset_with_track, format_text,
+    format_text_with_track, harden_bibliography_paragraphs_with_opts, harden_bibliography_styles,
+    harden_toc_styles, import_styles_xml, insert_toc_field_with_opts, inspect_full_metadata,
     lint_document_with_styles, lint_mojibake_rfonts_in_xml, list_numbered_paragraphs,
-    parse_custom_properties, parse_styles_heading_levels, replace_font_in_xml,
-    resolve_document_section_spans, restart_list_range, sync_line_number_character_style,
+    list_revisions, parse_custom_properties, parse_styles_heading_levels, reject_revisions,
+    replace_font_in_xml, resolve_document_section_spans, restart_list_range,
+    sync_line_number_character_style, table_set_props_with_track, table_style_preset_with_track,
+    update_section_layout_with_track,
 };
 use wordx_span::{DocumentIndex, verify_well_formed_xml};
 
@@ -730,4 +735,271 @@ fn numbering_sync_heading_fonts_ppr_change_and_paired_outline() {
     assert_eq!(rep.levels_updated, 1);
     assert!(updated_nxml.contains(r#"w:ascii="Times New Roman""#));
     assert!(updated_nxml.contains(r#"w:ascii="Courier New""#));
+}
+
+#[test]
+fn tracked_format_text_para_page_preset_roundtrip_and_non_nesting() {
+    let track = FormatTrackOptions {
+        author: "Reviewer".to_string(),
+        date_iso: Some("2026-05-01T12:00:00Z".to_string()),
+    };
+    let list_revs = |xml: &str| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        list_revisions(xml, &i)
+    };
+    let accept_with = |xml: &str, filter: &RevisionFilter| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        accept_revisions(xml, &i, filter).unwrap()
+    };
+    let reject_with = |xml: &str, filter: &RevisionFilter| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        reject_revisions(xml, &i, filter, filter.is_empty()).unwrap()
+    };
+
+    // 1. format_text_with_track: emits w:rPrChange, preserves guards, skips no-ops, never nests,
+    //    and round-trips with list_revisions / accept_revisions / reject_revisions.
+    let text_doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+        r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p>"#,
+        r#"<w:r><w:rPr><w:b/><w:color w:val="0000FF"/></w:rPr><w:t>Live</w:t></w:r>"#,
+        r#"<w:del w:id="5" w:author="Old"><w:r><w:delText>Deleted</w:delText></w:r></w:del>"#,
+        r#"<m:oMath><m:r><w:rPr><w:b/></w:rPr><m:t>x</m:t></m:r></m:oMath>"#,
+        r#"<mc:AlternateContent><mc:Choice Requires="w14"/><mc:Fallback><w:r><w:t>Fallback</w:t></w:r></mc:Fallback></mc:AlternateContent>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        r#"</w:p></w:body></w:document>"#,
+    );
+    let idx = DocumentIndex::parse(text_doc).unwrap();
+    let spec1 = TextFormatSpec {
+        color: Some("FF0000".to_string()),
+        ..Default::default()
+    };
+    let all_scope = ParaScope::All {
+        include_tables: false,
+    };
+    let (tracked1, rep1) =
+        format_text_with_track(text_doc, &idx, &all_scope, &spec1, Some(&track)).unwrap();
+    verify_well_formed_xml(&tracked1).unwrap();
+    assert_eq!(rep1.items_updated, 1);
+    assert!(tracked1.contains(r#"<w:color w:val="FF0000"/>"#));
+    assert!(tracked1.contains(r#"<w:rPrChange w:id="6" w:author="Reviewer" w:date="2026-05-01T12:00:00Z"><w:rPr><w:b/><w:color w:val="0000FF"/></w:rPr></w:rPrChange>"#));
+    // Guards untouched
+    assert!(tracked1.contains(
+        r#"<w:del w:id="5" w:author="Old"><w:r><w:delText>Deleted</w:delText></w:r></w:del>"#
+    ));
+    assert!(
+        tracked1.contains(r#"<m:oMath><m:r><w:rPr><w:b/></w:rPr><m:t>x</m:t></m:r></m:oMath>"#)
+    );
+    assert!(tracked1.contains(r#"<mc:Fallback><w:r><w:t>Fallback</w:t></w:r></mc:Fallback>"#));
+    assert!(tracked1.contains(r#"<w:r><w:instrText> PAGE </w:instrText></w:r>"#));
+
+    // Re-applying the exact same spec is a no-op (no new revision emitted).
+    let idx1 = DocumentIndex::parse(&tracked1).unwrap();
+    let (noop_out, noop_rep) =
+        format_text_with_track(&tracked1, &idx1, &all_scope, &spec1, Some(&track)).unwrap();
+    assert_eq!(noop_rep.items_updated, 0);
+    assert_eq!(noop_out, tracked1);
+
+    // Re-formatting with a new color replaces w:rPrChange cleanly without nesting.
+    let spec2 = TextFormatSpec {
+        color: Some("00AA00".to_string()),
+        ..Default::default()
+    };
+    let (tracked2, rep2) =
+        format_text_with_track(&tracked1, &idx1, &all_scope, &spec2, Some(&track)).unwrap();
+    verify_well_formed_xml(&tracked2).unwrap();
+    assert_eq!(rep2.items_updated, 1);
+    assert_eq!(tracked2.matches("<w:rPrChange ").count(), 1);
+    assert!(tracked2.contains(r#"<w:rPrChange w:id="7""#));
+
+    // Review list / accept / reject round-trip on tracked1.
+    let revs = list_revs(&tracked1);
+    assert!(revs.iter().any(|r| r.id == "6" && r.author == "Reviewer"));
+    let (accepted, _) = accept_with(
+        &tracked1,
+        &RevisionFilter {
+            ids: vec!["6".to_string()],
+            author: None,
+        },
+    );
+    verify_well_formed_xml(&accepted).unwrap();
+    assert!(!accepted.contains("<w:rPrChange"));
+    assert!(accepted.contains(r#"<w:color w:val="FF0000"/>"#));
+
+    let (rejected, _) = reject_with(
+        &tracked1,
+        &RevisionFilter {
+            ids: vec!["6".to_string()],
+            author: None,
+        },
+    );
+    verify_well_formed_xml(&rejected).unwrap();
+    assert!(!rejected.contains("<w:rPrChange"));
+    assert!(rejected.contains(r#"<w:color w:val="0000FF"/>"#));
+    assert!(!rejected.contains(r#"<w:color w:val="FF0000"/>"#));
+
+    // 2. format_para_with_clear_tabs_tracked: canonical order (after w:rPr and w:sectPr),
+    //    excludes w:rPr / w:sectPr from snapshot, round-trips accept/reject.
+    let para_doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:pPr><w:jc w:val="left"/><w:rPr><w:b/></w:rPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let pidx = DocumentIndex::parse(para_doc).unwrap();
+    let pspec = ParaFormatSpec {
+        align: Some(AlignKind::Center),
+        ..Default::default()
+    };
+    let (ptracked, prep) = format_para_with_clear_tabs_tracked(
+        para_doc,
+        &pidx,
+        &all_scope,
+        &pspec,
+        false,
+        Some(&track),
+    )
+    .unwrap();
+    verify_well_formed_xml(&ptracked).unwrap();
+    assert_eq!(prep.items_updated, 1);
+    assert!(ptracked.find("</w:sectPr>").unwrap() < ptracked.find("<w:pPrChange ").unwrap());
+    let ppr_change_slice = &ptracked[ptracked.find("<w:pPrChange ").unwrap()..];
+    assert!(ppr_change_slice.contains(r#"<w:jc w:val="left"/>"#));
+    assert!(!ppr_change_slice.contains("<w:rPr>"));
+    assert!(!ppr_change_slice.contains("<w:sectPr>"));
+    let (prejected, _) = reject_with(&ptracked, &RevisionFilter::default());
+    verify_well_formed_xml(&prejected).unwrap();
+    assert!(!prejected.contains("<w:pPrChange"));
+    assert!(prejected.contains(r#"<w:jc w:val="left"/>"#));
+    assert!(prejected.contains("<w:rPr><w:b/></w:rPr>"));
+    assert!(prejected.contains("<w:sectPr>"));
+
+    // 3. format_page_with_track & update_section_layout_with_track: w:sectPrChange last child,
+    //    no-op skip, accept/reject round-trip.
+    let page_doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:p><w:r><w:t>Sec0</w:t></w:r></w:p>"#,
+        r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#,
+        r#"</w:body></w:document>"#,
+    );
+    let page_spec = PageLayoutSpec {
+        paper: Some(PaperKind::A4),
+        ..Default::default()
+    };
+    let (page_tracked, page_rep) =
+        update_section_layout_with_track(page_doc, Some(0), &page_spec, Some(&track)).unwrap();
+    verify_well_formed_xml(&page_tracked).unwrap();
+    assert_eq!(page_rep.items_updated, 1);
+    assert!(page_tracked.contains("<w:sectPrChange "));
+    assert!(
+        page_tracked.find("<w:pgMar ").unwrap() < page_tracked.find("<w:sectPrChange ").unwrap()
+    );
+    assert!(page_tracked.contains(r#"<w:pgSz w:w="11906" w:h="16838"/>"#));
+    // No-op re-apply
+    let (page_noop, page_noop_rep) =
+        format_page_with_track(&page_tracked, &page_spec, Some(&track)).unwrap();
+    assert_eq!(page_noop_rep.items_updated, 0);
+    assert_eq!(page_noop, page_tracked);
+    // Reject restores Letter paper size
+    let (page_rej, _) = reject_with(&page_tracked, &RevisionFilter::default());
+    verify_well_formed_xml(&page_rej).unwrap();
+    assert!(!page_rej.contains("<w:sectPrChange"));
+    assert!(page_rej.contains(r#"w:w="12240""#));
+
+    // 4. format_preset_with_track: emits unique IDs across rPrChange, pPrChange, sectPrChange.
+    let preset = FormatPreset::parse("nature-manuscript").unwrap();
+    let (preset_tracked, preset_rep) =
+        format_preset_with_track(page_doc, preset, Some(&track)).unwrap();
+    verify_well_formed_xml(&preset_tracked).unwrap();
+    assert!(preset_rep.items_updated >= 3);
+    assert!(preset_tracked.contains("<w:rPrChange "));
+    assert!(preset_tracked.contains("<w:pPrChange "));
+    assert!(preset_tracked.contains("<w:sectPrChange "));
+    let preset_revs = list_revs(&preset_tracked);
+    let unique_ids: std::collections::HashSet<&str> =
+        preset_revs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        preset_revs.len(),
+        "preset revision IDs must be strictly unique"
+    );
+    let (preset_acc, _) = accept_with(&preset_tracked, &RevisionFilter::default());
+    verify_well_formed_xml(&preset_acc).unwrap();
+    assert!(list_revs(&preset_acc).is_empty());
+}
+
+#[test]
+fn tracked_table_style_and_props_roundtrip_and_noop() {
+    let track = FormatTrackOptions {
+        author: "TableEd".to_string(),
+        date_iso: Some("2026-05-01T12:00:00Z".to_string()),
+    };
+    let list_revs = |xml: &str| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        list_revisions(xml, &i)
+    };
+    let accept_all = |xml: &str| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        accept_revisions(xml, &i, &RevisionFilter::default()).unwrap()
+    };
+    let reject_all = |xml: &str| {
+        let i = DocumentIndex::parse(xml).unwrap();
+        reject_revisions(xml, &i, &RevisionFilter::default(), true).unwrap()
+    };
+    let tbl_doc = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/></w:tblPr>"#,
+        r#"<w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        r#"<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>"#,
+        r#"</w:tbl></w:body></w:document>"#,
+    );
+
+    let (styled, srep) =
+        table_style_preset_with_track(tbl_doc, 0, TablePreset::ThreeLine, true, true, Some(&track))
+            .unwrap();
+    verify_well_formed_xml(&styled).unwrap();
+    assert!(srep.track_changes);
+    assert!(styled.contains("<w:tblPrChange "));
+    assert!(styled.contains("<w:trPrChange "));
+    assert!(styled.contains("<w:tcPrChange "));
+    // Canonical ordering: *PrChange is last child before closing tag.
+    assert!(styled.contains("</w:tblPrChange></w:tblPr>"));
+    assert!(styled.contains("</w:trPrChange></w:trPr>"));
+    assert!(styled.contains("</w:tcPrChange></w:tcPr>"));
+
+    // No-op re-apply emits no new revisions.
+    let (styled_noop, noop_rep) =
+        table_style_preset_with_track(&styled, 0, TablePreset::ThreeLine, true, true, Some(&track))
+            .unwrap();
+    assert!(!noop_rep.track_changes);
+    assert_eq!(styled_noop, styled);
+
+    // table_set_props_with_track with h_align emits w:tcPrChange + cell w:pPrChange, without nesting.
+    let props_spec = TablePropsSpec {
+        rows: Some(vec![0]),
+        shading: Some(Some("F2F2F2".to_string())),
+        h_align: Some(TableHAlign::Center),
+        ..Default::default()
+    };
+    let (propped, prep) =
+        table_set_props_with_track(&styled, 0, &props_spec, Some(&track)).unwrap();
+    verify_well_formed_xml(&propped).unwrap();
+    assert!(prep.track_changes);
+    assert!(propped.contains(r#"<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/>"#));
+    assert!(propped.contains("<w:pPrChange "));
+
+    // Round-trip list / accept / reject.
+    let revs = list_revs(&propped);
+    assert!(!revs.is_empty());
+    let unique_ids: std::collections::HashSet<&str> = revs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), revs.len());
+
+    let (accepted, _) = accept_all(&propped);
+    verify_well_formed_xml(&accepted).unwrap();
+    assert!(list_revs(&accepted).is_empty());
+    assert!(accepted.contains(r#"w:fill="F2F2F2""#));
+
+    let (rejected, _) = reject_all(&styled);
+    verify_well_formed_xml(&rejected).unwrap();
+    assert!(list_revs(&rejected).is_empty());
+    assert!(!rejected.contains("<w:tblBorders>"));
 }

@@ -15,11 +15,14 @@ use wordx_span::{
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::footnotes::NoteKind;
-use crate::format::{AlignKind, FormatReport, PageLayoutSpec, format_page, patch_sect_pr_xml};
+use crate::format::{
+    AlignKind, FormatReport, PageLayoutSpec, format_page_with_track, patch_sect_pr_xml_with_track,
+};
 use crate::ooxml_props::{
     XmlChildElem, parse_direct_children, render_empty_tag, sect_rank, upsert_attr,
     upsert_ranked_elem,
 };
+use crate::track::FormatTrackOptions;
 
 /// Page margins (in twips) extracted from a `<w:sectPr>` element.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,8 +567,19 @@ pub fn update_section_layout(
     section_idx: Option<usize>,
     spec: &PageLayoutSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    update_section_layout_with_track(doc_xml, section_idx, spec, None)
+}
+
+/// Updates page layout properties on a single section (`Some(section_idx)`) or all
+/// body sections (`None`), emitting `<w:sectPrChange>` revisions when `track` is `Some`.
+pub fn update_section_layout_with_track(
+    doc_xml: &str,
+    section_idx: Option<usize>,
+    spec: &PageLayoutSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
     let Some(idx) = section_idx else {
-        return format_page(doc_xml, spec);
+        return format_page_with_track(doc_xml, spec, track);
     };
 
     let slots = find_body_section_slots(doc_xml)?;
@@ -575,7 +589,18 @@ pub fn update_section_layout(
             slots.len()
         ))
     })?;
-    let updated_sect = patch_sect_pr_xml(slot.span.slice(doc_xml), spec)?;
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    let (updated_sect, changed) =
+        patch_sect_pr_xml_with_track(slot.span.slice(doc_xml), spec, tracker.as_mut())?;
+    if tracker.is_some() && !changed {
+        return Ok((
+            doc_xml.to_string(),
+            FormatReport {
+                action: "format_page".to_string(),
+                items_updated: 0,
+            },
+        ));
+    }
     let mut patches = PatchSet::new();
     patches.replace(slot.span, updated_sect);
     let updated = patches.apply(doc_xml)?;

@@ -91,11 +91,14 @@ pub use format::{
     FormatReport, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
     OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ReplaceFontReport,
     TextFormatSpec, audit_font_table, clean_stray_outline_levels, clean_unused_fonts_in_font_table,
-    format_math, format_math_in_scope, format_page, format_para, format_para_into_patches,
-    format_para_with_clear_tabs, format_para_with_clear_tabs_into_patches, format_preset,
-    format_text, format_text_into_patches, inspect_formatting, is_safe_standard_font,
-    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
-    replace_font_in_font_table, replace_font_in_xml, resolve_scope,
+    format_math, format_math_in_scope, format_page, format_page_with_track, format_para,
+    format_para_into_patches, format_para_with_clear_tabs,
+    format_para_with_clear_tabs_into_patches, format_para_with_clear_tabs_into_patches_with_track,
+    format_para_with_clear_tabs_tracked, format_preset, format_preset_with_track, format_text,
+    format_text_into_patches, format_text_into_patches_with_track, format_text_with_track,
+    inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
+    parse_length_twips, parse_pt_value, replace_font_in_font_table, replace_font_in_xml,
+    resolve_scope,
 };
 pub use hyperlinks::{
     AddHyperlinkPatchResult, AddHyperlinkResult, BrokenHyperlink, HyperlinkItem,
@@ -112,7 +115,8 @@ pub use layout::{
     WatermarkResult, WatermarkSpec, apply_watermark, audit_section_page_numbering,
     insert_page_break, insert_section_break, inspect_section_continuity, list_headers_footers,
     list_sections, set_header_footer, set_note_props, set_page_border, set_section_page_numbers,
-    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
+    unlink_header_footer, update_section_layout, update_section_layout_with_track,
+    wrap_range_as_landscape_section,
 };
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, LintXmlScan, StylesLintCache,
@@ -194,9 +198,12 @@ pub use table_edit::{
     table_from_csv, table_insert_row, table_merge_cells, table_set_cell,
     table_set_cell_into_patches, table_set_col_widths,
     table_set_col_widths_in_section_into_patches, table_set_col_widths_into_patches,
-    table_set_formula, table_set_props, table_set_props_into_patches, table_split_cell,
-    table_style_preset, table_style_preset_into_patches, table_style_three_line,
-    table_style_three_line_with_opts, toggle_checkbox, toggle_checkbox_into_patches,
+    table_set_formula, table_set_props, table_set_props_into_patches,
+    table_set_props_into_patches_with_track, table_set_props_with_track, table_split_cell,
+    table_style_preset, table_style_preset_into_patches,
+    table_style_preset_into_patches_with_track, table_style_preset_with_track,
+    table_style_three_line, table_style_three_line_with_opts, toggle_checkbox,
+    toggle_checkbox_into_patches,
 };
 pub use template::{
     TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateOccurrence,
@@ -207,7 +214,7 @@ pub use textbox::{
     TextboxDetail, TextboxInfo, TextboxReplaceReport, TextboxSelector, list_textboxes,
     read_textbox, replace_textbox_text, resolve_textbox,
 };
-pub use track::TrackChangeBuilder;
+pub use track::{FormatTrackOptions, PropChangeKind, TrackChangeBuilder};
 pub use validate_scan::{PartValidationScan, ScannedHyperlink, ScannedImageRelRef};
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use xref::{
