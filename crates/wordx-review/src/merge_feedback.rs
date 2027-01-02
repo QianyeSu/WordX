@@ -1811,7 +1811,7 @@ fn anchor_comment_markers_on_paragraphs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::comments::parse_comments_with_anchors;
+    use crate::comments::parse_comments_full;
     use std::collections::BTreeMap;
 
     #[derive(Clone, Default)]
@@ -1946,7 +1946,7 @@ mod tests {
 
         // Comment parts & registrations must be present and well-formed without ID collisions.
         let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
-        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
+        let parsed = parse_comments_full(&cxml, &merged_doc, None).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].id, "2");
         assert_eq!(parsed[1].para_idx, Some(1));
@@ -2010,7 +2010,7 @@ mod tests {
         assert!(!merged_idx.paragraphs[0].has_revisions);
 
         let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
-        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
+        let parsed = parse_comments_full(&cxml, &merged_doc, None).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].para_idx, Some(0));
         assert_eq!(parsed[0].text, "Please verify citation.");
@@ -2408,7 +2408,7 @@ mod tests {
 
         let merged_doc = into_pkg.read_part_string("word/document.xml").unwrap();
         let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
-        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
+        let parsed = parse_comments_full(&cxml, &merged_doc, None).unwrap();
         assert_eq!(parsed.len(), 3);
         let c1 = parsed
             .iter()
