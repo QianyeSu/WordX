@@ -766,23 +766,35 @@ pub fn lint_word_windows_refusal_parts_with_scan(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lint_word_windows_refusal_parts_inner(
-    package_parts: &[String],
-    doc_has_fn_pr: bool,
-    doc_has_en_pr: bool,
-    settings_xml: Option<&str>,
-    numbering_xml: Option<&str>,
-    custom_xml: Option<&str>,
-    extra_story_parts: &[(&str, &str)],
-    doc_nested_sdts: Option<&[(Option<usize>, String)]>,
-) -> Vec<LintIssue> {
+struct WindowsRefusalCoreInput<'a> {
+    package_parts: &'a [String],
+    doc_note_pr: (bool, bool),
+    settings_note_pr: Option<(bool, bool)>,
+    custom_xml: Option<&'a str>,
+    doc_nested_sdts: Option<&'a [(Option<usize>, String)]>,
+}
+
+fn eval_word_windows_refusal<'a, F, I>(
+    input: WindowsRefusalCoreInput<'a>,
+    count_pic_bullets: F,
+    extra_story_nested_sdts: I,
+) -> Vec<LintIssue>
+where
+    F: FnOnce() -> Option<usize>,
+    I: IntoIterator<Item = (&'a str, std::borrow::Cow<'a, [(Option<usize>, String)]>)>,
+{
     let mut issues = Vec::new();
 
-    let has_footnotes_part = package_parts.iter().any(|p| p == "word/footnotes.xml");
-    let has_endnotes_part = package_parts.iter().any(|p| p == "word/endnotes.xml");
+    let has_footnotes_part = input
+        .package_parts
+        .iter()
+        .any(|p| p == "word/footnotes.xml");
+    let has_endnotes_part = input.package_parts.iter().any(|p| p == "word/endnotes.xml");
 
-    let mut push_note_pr = |part_name: &str, has_fn_pr: bool, has_en_pr: bool| {
+    for (part_name, (has_fn_pr, has_en_pr)) in
+        std::iter::once(("word/document.xml", input.doc_note_pr))
+            .chain(input.settings_note_pr.map(|pr| ("word/settings.xml", pr)))
+    {
         if has_fn_pr && !has_footnotes_part {
             issues.push(LintIssue {
                 code: "WIN_MISSING_NOTES_PART".to_string(),
@@ -805,58 +817,88 @@ fn lint_word_windows_refusal_parts_inner(
                 snippet: "<w:endnotePr>".to_string(),
             });
         }
-    };
-
-    push_note_pr("word/document.xml", doc_has_fn_pr, doc_has_en_pr);
-    if let Some(sxml) = settings_xml {
-        let (has_fn_pr, has_en_pr) = scan_note_pr_presence(sxml);
-        push_note_pr("word/settings.xml", has_fn_pr, has_en_pr);
     }
 
-    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml)
+    if let Some(cxml) = input.custom_xml
         && has_mark_as_final_true(cxml)
+        && let Some(pic_bullets) = count_pic_bullets()
+        && pic_bullets >= 2
     {
-        let pic_bullets = count_num_pic_bullets(nxml);
-        if pic_bullets >= 2 {
-            issues.push(LintIssue {
-                    code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
-                    severity: LintSeverity::Error,
-                    para_idx: None,
-                    message: format!(
-                        "docProps/custom.xml sets _MarkAsFinal=true alongside {pic_bullets} <w:numPicBullet> elements in word/numbering.xml (Word for Windows refuses to open)"
-                    ),
-                    snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
-                });
-        }
+        issues.push(LintIssue {
+            code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
+            severity: LintSeverity::Error,
+            para_idx: None,
+            message: format!(
+                "docProps/custom.xml sets _MarkAsFinal=true alongside {pic_bullets} <w:numPicBullet> elements in word/numbering.xml (Word for Windows refuses to open)"
+            ),
+            snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
+        });
     }
 
-    if let Some(hits) = doc_nested_sdts {
-        for (para_idx, snippet) in hits {
-            issues.push(LintIssue {
-                code: "WIN_NESTED_SDT".to_string(),
-                severity: LintSeverity::Error,
-                para_idx: *para_idx,
-                message: "word/document.xml: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)".to_string(),
-                snippet: snippet.clone(),
-            });
-        }
-    }
-
-    for &(part_name, xml) in extra_story_parts {
-        for (para_idx, snippet) in find_nested_sdts_in_xml(xml) {
-            issues.push(LintIssue {
-                code: "WIN_NESTED_SDT".to_string(),
-                severity: LintSeverity::Error,
-                para_idx,
-                message: format!(
-                    "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
-                ),
-                snippet,
-            });
+    let doc_iter = input
+        .doc_nested_sdts
+        .map(|hits| ("word/document.xml", std::borrow::Cow::Borrowed(hits)));
+    for (part_name, hits) in doc_iter.into_iter().chain(extra_story_nested_sdts) {
+        match hits {
+            std::borrow::Cow::Borrowed(slice) => {
+                for (para_idx, snippet) in slice {
+                    issues.push(LintIssue {
+                        code: "WIN_NESTED_SDT".to_string(),
+                        severity: LintSeverity::Error,
+                        para_idx: *para_idx,
+                        message: format!(
+                            "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
+                        ),
+                        snippet: snippet.clone(),
+                    });
+                }
+            }
+            std::borrow::Cow::Owned(vec) => {
+                for (para_idx, snippet) in vec {
+                    issues.push(LintIssue {
+                        code: "WIN_NESTED_SDT".to_string(),
+                        severity: LintSeverity::Error,
+                        para_idx,
+                        message: format!(
+                            "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
+                        ),
+                        snippet,
+                    });
+                }
+            }
         }
     }
 
     issues
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lint_word_windows_refusal_parts_inner(
+    package_parts: &[String],
+    doc_has_fn_pr: bool,
+    doc_has_en_pr: bool,
+    settings_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    custom_xml: Option<&str>,
+    extra_story_parts: &[(&str, &str)],
+    doc_nested_sdts: Option<&[(Option<usize>, String)]>,
+) -> Vec<LintIssue> {
+    eval_word_windows_refusal(
+        WindowsRefusalCoreInput {
+            package_parts,
+            doc_note_pr: (doc_has_fn_pr, doc_has_en_pr),
+            settings_note_pr: settings_xml.map(scan_note_pr_presence),
+            custom_xml,
+            doc_nested_sdts,
+        },
+        || numbering_xml.map(count_num_pic_bullets),
+        extra_story_parts.iter().map(|&(part_name, xml)| {
+            (
+                part_name,
+                std::borrow::Cow::Owned(find_nested_sdts_in_xml(xml)),
+            )
+        }),
+    )
 }
 
 /// Evaluates the Word-for-Windows refusal rules using pre-computed
@@ -870,74 +912,22 @@ pub fn lint_word_windows_refusal_from_scans(
     extra_story_scans: &[(&str, &crate::validate_scan::PartValidationScan)],
     check_doc_nested_sdt: bool,
 ) -> Vec<LintIssue> {
-    let mut issues = Vec::new();
-
-    let has_footnotes_part = package_parts.iter().any(|p| p == "word/footnotes.xml");
-    let has_endnotes_part = package_parts.iter().any(|p| p == "word/endnotes.xml");
-
-    for (part_name, scan) in std::iter::once(("word/document.xml", doc_scan))
-        .chain(settings_scan.map(|s| ("word/settings.xml", s)))
-    {
-        if scan.has_footnote_pr && !has_footnotes_part {
-            issues.push(LintIssue {
-                code: "WIN_MISSING_NOTES_PART".to_string(),
-                severity: LintSeverity::Error,
-                para_idx: None,
-                message: format!(
-                    "{part_name} declares <w:footnotePr> but word/footnotes.xml is missing from the package (Word for Windows refuses to open)"
-                ),
-                snippet: "<w:footnotePr>".to_string(),
-            });
-        }
-        if scan.has_endnote_pr && !has_endnotes_part {
-            issues.push(LintIssue {
-                code: "WIN_MISSING_NOTES_PART".to_string(),
-                severity: LintSeverity::Error,
-                para_idx: None,
-                message: format!(
-                    "{part_name} declares <w:endnotePr> but word/endnotes.xml is missing from the package (Word for Windows refuses to open)"
-                ),
-                snippet: "<w:endnotePr>".to_string(),
-            });
-        }
-    }
-
-    if let (Some(cxml), Some(nscan)) = (custom_xml, numbering_scan)
-        && has_mark_as_final_true(cxml)
-    {
-        let pic_bullets = nscan.num_pic_bullet_count;
-        if pic_bullets >= 2 {
-            issues.push(LintIssue {
-                code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
-                severity: LintSeverity::Error,
-                para_idx: None,
-                message: format!(
-                    "docProps/custom.xml sets _MarkAsFinal=true alongside {pic_bullets} <w:numPicBullet> elements in word/numbering.xml (Word for Windows refuses to open)"
-                ),
-                snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
-            });
-        }
-    }
-
-    let doc_iter = check_doc_nested_sdt.then_some(("word/document.xml", doc_scan));
-    for (part_name, scan) in doc_iter
-        .into_iter()
-        .chain(extra_story_scans.iter().copied())
-    {
-        for (para_idx, snippet) in &scan.nested_sdts {
-            issues.push(LintIssue {
-                code: "WIN_NESTED_SDT".to_string(),
-                severity: LintSeverity::Error,
-                para_idx: *para_idx,
-                message: format!(
-                    "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
-                ),
-                snippet: snippet.clone(),
-            });
-        }
-    }
-
-    issues
+    eval_word_windows_refusal(
+        WindowsRefusalCoreInput {
+            package_parts,
+            doc_note_pr: (doc_scan.has_footnote_pr, doc_scan.has_endnote_pr),
+            settings_note_pr: settings_scan.map(|s| (s.has_footnote_pr, s.has_endnote_pr)),
+            custom_xml,
+            doc_nested_sdts: check_doc_nested_sdt.then_some(doc_scan.nested_sdts.as_slice()),
+        },
+        || numbering_scan.map(|s| s.num_pic_bullet_count),
+        extra_story_scans.iter().map(|&(part_name, scan)| {
+            (
+                part_name,
+                std::borrow::Cow::Borrowed(scan.nested_sdts.as_slice()),
+            )
+        }),
+    )
 }
 
 /// Inspects package-level parts (`docProps/core.xml`, `docProps/app.xml`, `word/comments.xml`,
