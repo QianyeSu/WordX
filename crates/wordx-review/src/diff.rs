@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use quick_xml::Reader;
@@ -77,6 +77,7 @@ pub fn diff_documents(
         .max_id
         .max(new_idx.revision_stats.max_id);
     let mut tb = TrackChangeBuilder::new(author, &resolved_date, max_id);
+    let mut bm_remapper = BookmarkRemapper::from_index(&old_idx);
     let mut patches = PatchSet::new();
 
     let mut report = DiffReport {
@@ -116,6 +117,7 @@ pub fn diff_documents(
                         old_body[oi].span.start,
                         &mut patches,
                         &mut tb,
+                        &mut bm_remapper,
                         author,
                         &resolved_date,
                         &mut report,
@@ -132,6 +134,7 @@ pub fn diff_documents(
                         old_body[oi].span.start,
                         &mut patches,
                         &mut tb,
+                        &mut bm_remapper,
                         author,
                         &resolved_date,
                         &mut report,
@@ -163,6 +166,7 @@ pub fn diff_documents(
                         old_body[oi].span.start,
                         &mut patches,
                         &mut tb,
+                        &mut bm_remapper,
                         author,
                         &resolved_date,
                         &mut report,
@@ -196,6 +200,7 @@ pub fn diff_documents(
                 new_doc_xml,
                 np,
                 &mut tb,
+                &mut bm_remapper,
                 author,
                 &resolved_date,
                 &mut report.insertions,
@@ -329,6 +334,7 @@ fn emit_inserted_paragraphs(
     insert_offset: usize,
     patches: &mut PatchSet,
     tb: &mut TrackChangeBuilder,
+    bm_remapper: &mut BookmarkRemapper,
     author: &str,
     date_iso: &str,
     report: &mut DiffReport,
@@ -339,6 +345,7 @@ fn emit_inserted_paragraphs(
             new_doc_xml,
             np,
             tb,
+            bm_remapper,
             author,
             date_iso,
             &mut report.insertions,
@@ -1995,6 +2002,109 @@ fn merge_adjacent(spans: Vec<DiffSpan>) -> Vec<DiffSpan> {
     out
 }
 
+struct BookmarkRemapper {
+    used_ids: HashSet<String>,
+    next_id: i64,
+}
+
+impl BookmarkRemapper {
+    fn from_index(index: &DocumentIndex) -> Self {
+        let mut used_ids = HashSet::with_capacity(index.bookmarks.len());
+        let mut max_id = -1i64;
+        for bm in &index.bookmarks {
+            used_ids.insert(bm.id.clone());
+            if let Ok(n) = bm.id.trim().parse::<i64>() {
+                max_id = max_id.max(n);
+            }
+        }
+        Self {
+            used_ids,
+            next_id: max_id.saturating_add(1).max(0),
+        }
+    }
+
+    fn alloc_id(&mut self) -> String {
+        loop {
+            let candidate = self.next_id.to_string();
+            self.next_id = self.next_id.saturating_add(1);
+            if self.used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+}
+
+fn rewrite_bookmark_id_attr(tag: &str, new_id: &str) -> String {
+    for attr in crate::sanitize::scan_tag_attributes(tag) {
+        if attr.name == "w:id" {
+            return format!(
+                "{}{}{}",
+                &tag[..attr.val_start],
+                wordx_span::escape_xml_attr(new_id),
+                &tag[attr.val_end..]
+            );
+        }
+    }
+    tag.to_string()
+}
+
+struct BookmarkSlot {
+    body_offset: usize,
+    is_start: bool,
+    id: Option<String>,
+    tag_xml: String,
+    close_tag: Option<&'static str>,
+}
+
+fn splice_remapped_bookmarks(
+    body: String,
+    slots: &[BookmarkSlot],
+    bm_remapper: &mut BookmarkRemapper,
+) -> String {
+    let mut start_counts: HashMap<&str, usize> = HashMap::new();
+    let mut end_counts: HashMap<&str, usize> = HashMap::new();
+    let mut open_starts: Vec<&str> = Vec::new();
+    let mut matched: HashSet<&str> = HashSet::new();
+
+    for slot in slots {
+        let Some(ref id) = slot.id else {
+            continue;
+        };
+        if slot.is_start {
+            *start_counts.entry(id.as_str()).or_insert(0) += 1;
+            open_starts.push(id.as_str());
+        } else {
+            *end_counts.entry(id.as_str()).or_insert(0) += 1;
+            if let Some(pos) = open_starts.iter().rposition(|s| *s == id.as_str()) {
+                open_starts.remove(pos);
+                matched.insert(id.as_str());
+            }
+        }
+    }
+    matched.retain(|id| start_counts.get(id) == Some(&1) && end_counts.get(id) == Some(&1));
+
+    let mut para_bm_map: HashMap<String, String> = HashMap::with_capacity(matched.len());
+    let mut out = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    for slot in slots {
+        out.push_str(&body[cursor..slot.body_offset]);
+        cursor = slot.body_offset;
+        if let Some(orig_id) = slot.id.as_deref()
+            && matched.contains(orig_id)
+        {
+            let new_id = para_bm_map
+                .entry(orig_id.to_string())
+                .or_insert_with(|| bm_remapper.alloc_id());
+            out.push_str(&rewrite_bookmark_id_attr(&slot.tag_xml, new_id));
+            if let Some(close_tag) = slot.close_tag {
+                out.push_str(close_tag);
+            }
+        }
+    }
+    out.push_str(&body[cursor..]);
+    out
+}
+
 /// Builds a `<w:p>` for an inserted paragraph from `new_doc_xml`, wrapping normal runs
 /// in `<w:ins>` and marking `<w:pPr><w:rPr><w:ins .../></w:rPr></w:pPr>`, while keeping
 /// `<m:oMath>`, `<w:drawing>`, `<w:sdt>`, and `<w:fldChar>` citation fields strictly outside `<w:ins>`.
@@ -2002,6 +2112,7 @@ fn build_inserted_paragraph_xml(
     new_doc_xml: &str,
     new_p: &ParagraphSpan,
     tb: &mut TrackChangeBuilder,
+    bm_remapper: &mut BookmarkRemapper,
     author: &str,
     date_iso: &str,
     insertions: &mut usize,
@@ -2040,10 +2151,13 @@ fn build_inserted_paragraph_xml(
     let mut hyperlink_depth = 0usize;
     let mut complex_field_depth = 0usize;
 
+    let mut run_depth = 0usize;
     let mut run_start: Option<usize> = None;
     let mut run_has_protected = false;
     let mut run_fld_begin = false;
     let mut run_fld_end = false;
+    let mut bm_slots: Vec<BookmarkSlot> = Vec::new();
+    let mut bm_open_slot_stack: Vec<usize> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -2098,7 +2212,7 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
 
-                if run_start.is_none()
+                if run_depth == 0
                     && matches!(
                         qn.as_ref(),
                         "m:oMath"
@@ -2115,7 +2229,7 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
 
-                if run_start.is_none() && qn.as_ref() == "w:hyperlink" {
+                if run_depth == 0 && qn.as_ref() == "w:hyperlink" {
                     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
                     if complex_field_depth > 0 {
                         protected_depth = 1;
@@ -2127,17 +2241,39 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
 
-                if qn.as_ref() == "w:r" && run_start.is_none() {
-                    run_start = Some(ev_start);
-                    run_has_protected = false;
-                    run_fld_begin = false;
-                    run_fld_end = false;
+                if run_depth == 0 && matches!(qn.as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") {
+                    flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                    let slot_idx = bm_slots.len();
+                    bm_slots.push(BookmarkSlot {
+                        body_offset: body.len(),
+                        is_start: qn.as_ref() == "w:bookmarkStart",
+                        id: wordx_span::attr_value_lossy(e, "w:id"),
+                        tag_xml: para_xml[ev_start..ev_end].to_string(),
+                        close_tag: None,
+                    });
+                    bm_open_slot_stack.push(slot_idx);
                     continue;
                 }
 
-                if run_start.is_some() {
+                if qn.as_ref() == "w:r" {
+                    run_depth += 1;
+                    if run_depth == 1 {
+                        run_start = Some(ev_start);
+                        run_has_protected = false;
+                        run_fld_begin = false;
+                        run_fld_end = false;
+                    }
+                    continue;
+                }
+
+                if run_depth == 1 {
                     match qn.as_ref() {
-                        "w:drawing" | "w:pict" | "w:object" | "w:instrText" => {
+                        "w:drawing"
+                        | "w:pict"
+                        | "w:object"
+                        | "w:instrText"
+                        | "w:ruby"
+                        | "mc:AlternateContent" => {
                             run_has_protected = true;
                         }
                         "w:fldChar" => {
@@ -2161,9 +2297,9 @@ fn build_inserted_paragraph_xml(
                 if p_depth != 1 || ppr_depth > 0 || del_depth > 0 || protected_depth > 0 {
                     continue;
                 }
-                if run_start.is_some() {
+                if run_depth == 1 {
                     match qn.as_ref() {
-                        "w:drawing" | "w:pict" | "w:object" => {
+                        "w:drawing" | "w:pict" | "w:object" | "w:ruby" | "mc:AlternateContent" => {
                             run_has_protected = true;
                         }
                         "w:fldChar" => {
@@ -2180,16 +2316,23 @@ fn build_inserted_paragraph_xml(
                         }
                         _ => {}
                     }
-                } else if matches!(
-                    qn.as_ref(),
-                    "m:oMath"
-                        | "m:oMathPara"
-                        | "w:drawing"
-                        | "w:fldSimple"
-                        | "w:bookmarkStart"
-                        | "w:bookmarkEnd"
-                        | "w:hyperlink"
-                ) {
+                } else if run_depth == 0
+                    && matches!(qn.as_ref(), "w:bookmarkStart" | "w:bookmarkEnd")
+                {
+                    flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                    bm_slots.push(BookmarkSlot {
+                        body_offset: body.len(),
+                        is_start: qn.as_ref() == "w:bookmarkStart",
+                        id: wordx_span::attr_value_lossy(e, "w:id"),
+                        tag_xml: para_xml[ev_start..ev_end].to_string(),
+                        close_tag: None,
+                    });
+                } else if run_depth == 0
+                    && matches!(
+                        qn.as_ref(),
+                        "m:oMath" | "m:oMathPara" | "w:drawing" | "w:fldSimple" | "w:hyperlink"
+                    )
+                {
                     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
                     body.push_str(&para_xml[ev_start..ev_end]);
                 }
@@ -2241,23 +2384,38 @@ fn build_inserted_paragraph_xml(
                     hyperlink_depth -= 1;
                     continue;
                 }
-                if qn.as_ref() == "w:r"
-                    && let Some(rs) = run_start.take()
-                {
-                    let run_xml = &para_xml[rs..ev_end];
-                    if run_fld_begin {
-                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                        complex_field_depth += 1;
-                        body.push_str(run_xml);
-                    } else if run_fld_end {
-                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                        complex_field_depth = complex_field_depth.saturating_sub(1);
-                        body.push_str(run_xml);
-                    } else if complex_field_depth > 0 || run_has_protected {
-                        flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-                        body.push_str(run_xml);
-                    } else {
-                        buffered_runs.push_str(run_xml);
+                if run_depth == 0 && matches!(qn.as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") {
+                    if let Some(slot_idx) = bm_open_slot_stack.pop()
+                        && let Some(slot) = bm_slots.get_mut(slot_idx)
+                    {
+                        slot.close_tag = Some(if qn.as_ref() == "w:bookmarkStart" {
+                            "</w:bookmarkStart>"
+                        } else {
+                            "</w:bookmarkEnd>"
+                        });
+                    }
+                    continue;
+                }
+                if qn.as_ref() == "w:r" && run_depth > 0 {
+                    run_depth -= 1;
+                    if run_depth == 0
+                        && let Some(rs) = run_start.take()
+                    {
+                        let run_xml = &para_xml[rs..ev_end];
+                        if run_fld_begin {
+                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                            complex_field_depth += 1;
+                            body.push_str(run_xml);
+                        } else if run_fld_end {
+                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                            complex_field_depth = complex_field_depth.saturating_sub(1);
+                            body.push_str(run_xml);
+                        } else if complex_field_depth > 0 || run_has_protected {
+                            flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                            body.push_str(run_xml);
+                        } else {
+                            buffered_runs.push_str(run_xml);
+                        }
                     }
                 }
             }
@@ -2266,7 +2424,12 @@ fn build_inserted_paragraph_xml(
     }
 
     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
-    Ok(format!("<w:p>{new_ppr}{body}</w:p>"))
+    let final_body = if bm_slots.is_empty() {
+        body
+    } else {
+        splice_remapped_bookmarks(body, &bm_slots, bm_remapper)
+    };
+    Ok(format!("<w:p>{new_ppr}{final_body}</w:p>"))
 }
 
 #[cfg(test)]
@@ -2947,5 +3110,62 @@ mod tests {
             min_us as f64 / 1_000.0,
             max_us as f64 / 1_000.0,
         );
+    }
+
+    #[test]
+    fn diff_documents_preserves_inserted_ruby_and_alternate_content_runs() {
+        let old_doc = wrap_doc(r#"<w:p><w:r><w:t>Keep</w:t></w:r></w:p>"#);
+        let new_doc = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Keep</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>yi</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>一</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>"#,
+            r#"<w:p><w:r><mc:AlternateContent><mc:Choice Requires="w14"><w:r><w:t>Choice</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>Fallback</w:t></w:r></mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+        ));
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Tester", Some("2026-01-01T00:00:00Z")).unwrap();
+        wordx_span::verify_well_formed_part_xml(&diffed).unwrap();
+        let idx = DocumentIndex::parse(&diffed).unwrap();
+        assert_eq!(rep.paragraphs_inserted, 2);
+        assert_eq!(idx.paragraphs.len(), 3);
+        assert!(diffed.contains("<w:ruby>"));
+        assert!(diffed.contains("</w:ruby></w:r>"));
+        assert!(diffed.contains("<mc:AlternateContent>"));
+        assert!(diffed.contains("</mc:AlternateContent></w:r>"));
+    }
+
+    #[test]
+    fn diff_documents_remaps_bookmarks_handles_paired_tags_and_drops_unpaired_markers() {
+        let old_doc = wrap_doc(
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/><w:r><w:t>Keep</w:t></w:r></w:p>"#,
+        );
+        let new_doc = wrap_doc(concat!(
+            r#"<w:p><w:bookmarkStart w:id="5" w:name="CrossPara"/><w:r><w:t>Keep</w:t></w:r></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/><w:r><w:t>Added self-closing</w:t></w:r></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="9" w:name="Sec2"></w:bookmarkStart><w:r><w:t>Added paired tags</w:t></w:r><w:bookmarkEnd w:id="9"></w:bookmarkEnd><w:bookmarkStart w:id="12" w:name="Sec3"/><w:r><w:t>More</w:t></w:r><w:bookmarkEnd w:id="12"/><w:bookmarkEnd w:id="5"></w:bookmarkEnd></w:p>"#,
+        ));
+
+        let (diffed, _) =
+            diff_documents(&old_doc, &new_doc, "Tester", Some("2026-01-01T00:00:00Z")).unwrap();
+        wordx_span::verify_well_formed_part_xml(&diffed).unwrap();
+        let bm_issues =
+            crate::validate_scan::PartValidationScan::scan("word/document.xml", &diffed)
+                .bookmark_issues;
+        assert!(bm_issues.is_empty(), "bookmark issues: {bm_issues:?}");
+        let bms = crate::bookmarks::list_bookmarks(&diffed, true).unwrap();
+        let sec2 = bms.iter().find(|b| b.name == "Sec2").unwrap();
+        let sec3 = bms.iter().find(|b| b.name == "Sec3").unwrap();
+        assert!(sec2.paired);
+        assert!(sec3.paired);
+        assert_eq!(sec2.id, "2");
+        assert_eq!(sec3.id, "3");
+        assert!(
+            bms.iter()
+                .any(|b| b.name == "_GoBack" && b.paired && b.id == "1")
+        );
+        assert!(!bms.iter().any(|b| b.name == "CrossPara"));
+        assert!(diffed.contains(r#"w:name="Sec2"></w:bookmarkStart>"#));
+        assert!(diffed.contains("</w:bookmarkEnd>"));
+        assert!(!diffed.contains(r#"<w:bookmarkStart w:id="5""#));
+        assert!(!diffed.contains(r#"<w:bookmarkEnd w:id="5""#));
     }
 }

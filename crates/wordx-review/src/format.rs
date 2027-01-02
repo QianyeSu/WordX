@@ -10,9 +10,10 @@ use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::ooxml_props::{
     XmlChildElem, parse_direct_children, ppr_rank, render_empty_tag, rpr_rank, sect_rank,
-    upsert_attr, upsert_ranked_elem,
+    upsert_attr, upsert_ranked_elem, upsert_ranked_raw_elem,
 };
 use crate::sanitize::resolve_rel_target;
+use crate::track::{FormatTrackOptions, PropChangeKind, TrackChangeBuilder, prop_children_changed};
 
 /// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
 /// typographic names (`初号`..`小六`) into Word half-points (`sz` = `pt * 2`).
@@ -1128,6 +1129,21 @@ pub fn format_text_into_patches(
     spec: &TextFormatSpec,
     patches: &mut PatchSet,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
+    format_text_into_patches_with_track(doc_xml, index, target_indices, spec, patches, None)
+}
+
+/// Appends character-level formatting (`<w:rPr>`) patches for `target_indices`
+/// into `patches`, emitting `<w:rPrChange>` revisions when `tracker` is `Some`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_text_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    target_indices: &[usize],
+    spec: &TextFormatSpec,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     let mut updated_runs = 0usize;
     let mut modified_paras = Vec::new();
 
@@ -1207,7 +1223,13 @@ pub fn format_text_into_patches(
                                 });
                             }
                         }
-                        "w:rPr" if run_depth == 1 => {
+                        "w:rPr"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut() {
                                 if r.rpr_change_depth == 0
                                     && r.rpr_depth == 0
@@ -1218,14 +1240,26 @@ pub fn format_text_into_patches(
                                 r.rpr_depth += 1;
                             }
                         }
-                        "w:rPrChange" if run_depth == 1 => {
+                        "w:rPrChange"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth > 0
                             {
                                 r.rpr_change_depth += 1;
                             }
                         }
-                        "w:t" if run_depth == 1 => {
+                        "w:t"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1233,7 +1267,13 @@ pub fn format_text_into_patches(
                                 r.has_wt = true;
                             }
                         }
-                        "w:fldChar" if run_depth == 1 => {
+                        "w:fldChar"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1251,7 +1291,13 @@ pub fn format_text_into_patches(
                                 }
                             }
                         }
-                        "w:instrText" | "w:drawing" | "w:ruby" if run_depth == 1 => {
+                        "w:instrText" | "w:drawing" | "w:pict" | "w:object" | "w:ruby"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1309,7 +1355,7 @@ pub fn format_text_into_patches(
                                     }
                                 }
                             }
-                            "w:drawing" => {
+                            "w:drawing" | "w:pict" | "w:object" | "w:ruby" | "w:instrText" => {
                                 if let Some(r) = cur_run.as_mut()
                                     && r.rpr_depth == 0
                                     && r.rpr_change_depth == 0
@@ -1339,12 +1385,24 @@ pub fn format_text_into_patches(
                         "w:del" if p_depth == 1 && ppr_depth == 0 => {
                             del_depth = del_depth.saturating_sub(1);
                         }
-                        "w:rPrChange" if run_depth == 1 => {
+                        "w:rPrChange"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut() {
                                 r.rpr_change_depth = r.rpr_change_depth.saturating_sub(1);
                             }
                         }
-                        "w:rPr" if run_depth == 1 => {
+                        "w:rPr"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth > 0
                             {
@@ -1388,10 +1446,17 @@ pub fn format_text_into_patches(
                                         .rpr_span
                                         .map(|sp| sp.slice(doc_xml))
                                         .unwrap_or("<w:rPr/>");
-                                    let new_rpr = patch_rpr_xml(existing_rpr, spec)?;
+                                    let (new_rpr, changed) = patch_rpr_xml_with_track(
+                                        existing_rpr,
+                                        spec,
+                                        tracker.as_deref_mut(),
+                                    )?;
                                     if r.rpr_span.is_none() && new_rpr == "<w:rPr></w:rPr>" {
                                         // Clearing absent attributes should not insert empty <w:rPr>.
-                                    } else if new_rpr != existing_rpr || r.rpr_span.is_none() {
+                                    } else if changed
+                                        || (tracker.is_none()
+                                            && (new_rpr != existing_rpr || r.rpr_span.is_none()))
+                                    {
                                         if let Some(sp) = r.rpr_span {
                                             patches.replace(sp, new_rpr);
                                         } else {
@@ -1431,9 +1496,39 @@ pub fn format_text(
     scope: &ParaScope,
     spec: &TextFormatSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_text_with_track(doc_xml, index, scope, spec, None)
+}
+
+/// Surgically updates character-level formatting (`<w:rPr>`) with optional
+/// `<w:rPrChange>` Track Changes emission when `track` is `Some`.
+pub fn format_text_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_text_with_tracker(doc_xml, index, scope, spec, tracker.as_mut())
+}
+
+fn format_text_with_tracker(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     let target_indices = resolve_scope(index, scope)?;
     let mut patches = PatchSet::new();
-    let (rep, _) = format_text_into_patches(doc_xml, index, &target_indices, spec, &mut patches)?;
+    let (rep, _) = format_text_into_patches_with_track(
+        doc_xml,
+        index,
+        &target_indices,
+        spec,
+        &mut patches,
+        tracker,
+    )?;
 
     let updated = if patches.is_empty() {
         doc_xml.to_string()
@@ -1447,7 +1542,19 @@ pub(crate) fn patch_rpr_xml(
     existing_rpr: &str,
     spec: &TextFormatSpec,
 ) -> Result<String, ReviewError> {
+    Ok(patch_rpr_xml_with_track(existing_rpr, spec, None)?.0)
+}
+
+pub(crate) fn patch_rpr_xml_with_track(
+    existing_rpr: &str,
+    spec: &TextFormatSpec,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     let (_, mut children) = parse_direct_children(existing_rpr, "w:rPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
     let is_super = children.iter().any(|c| {
         c.name == "w:vertAlign"
             && c.attrs
@@ -1563,8 +1670,20 @@ pub(crate) fn patch_rpr_xml(
         children.retain(|c| c.name != "w:spacing" && c.name != "w:w");
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::RPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::RPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:rPrChange", change_xml, rpr_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("<w:rPr>{inner}</w:rPr>"))
+    Ok((format!("<w:rPr>{inner}</w:rPr>"), changed))
 }
 
 fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
@@ -1582,6 +1701,39 @@ fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
     }
 }
 
+fn find_direct_ppr_start(para_xml: &str) -> Result<Option<usize>, ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => return Ok(None),
+            Event::Start(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    return Ok(Some(ev_start));
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    return Ok(Some(ev_start));
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Appends paragraph-level formatting (`<w:pPr>`) patches for `target_indices`
 /// into `patches` without immediately applying `patches` to `doc_xml`.
 ///
@@ -1593,7 +1745,15 @@ pub fn format_para_into_patches(
     spec: &ParaFormatSpec,
     patches: &mut PatchSet,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
-    format_para_with_clear_tabs_into_patches(doc_xml, index, target_indices, spec, false, patches)
+    format_para_with_clear_tabs_into_patches_with_track(
+        doc_xml,
+        index,
+        target_indices,
+        spec,
+        false,
+        patches,
+        None,
+    )
 }
 
 /// Appends paragraph-level formatting (`<w:pPr>`) patches with optional `<w:tabs>`
@@ -1608,6 +1768,30 @@ pub fn format_para_with_clear_tabs_into_patches(
     clear_tabs: bool,
     patches: &mut PatchSet,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
+    format_para_with_clear_tabs_into_patches_with_track(
+        doc_xml,
+        index,
+        target_indices,
+        spec,
+        clear_tabs,
+        patches,
+        None,
+    )
+}
+
+/// Appends paragraph-level formatting (`<w:pPr>`) patches with optional `<w:tabs>`
+/// removal into `patches`, emitting `<w:pPrChange>` revisions when `tracker` is `Some`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_para_with_clear_tabs_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    target_indices: &[usize],
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
@@ -1619,13 +1803,12 @@ pub fn format_para_with_clear_tabs_into_patches(
     for &p_idx in target_indices {
         let p = &index.paragraphs[p_idx];
         let para_xml = p.span.slice(doc_xml);
-        let open_end = para_xml
-            .find('>')
+        let open_end = crate::comments::find_open_tag_end(para_xml)
             .map(|i| p.span.start + i + 1)
             .ok_or_else(|| ReviewError::Edit(format!("malformed <w:p> at p{p_idx}")))?;
 
         let (ppr_span, existing_ppr) = if let Some(ppr_end) = p.p_pr_end {
-            if let Some(rel_start) = para_xml.find("<w:pPr") {
+            if let Some(rel_start) = find_direct_ppr_start(para_xml)? {
                 let sp = ByteSpan {
                     start: p.span.start + rel_start,
                     end: ppr_end,
@@ -1638,10 +1821,16 @@ pub fn format_para_with_clear_tabs_into_patches(
             (None, "<w:pPr/>".to_string())
         };
 
-        let new_ppr = patch_ppr_xml_with_opts(&existing_ppr, spec, clear_tabs)?;
+        let (new_ppr, changed) = patch_ppr_xml_with_opts_and_track(
+            &existing_ppr,
+            spec,
+            clear_tabs,
+            tracker.as_deref_mut(),
+        )?;
         if ppr_span.is_none() && new_ppr == "<w:pPr></w:pPr>" {
             // Clearing absent paragraph properties should not insert empty <w:pPr>.
-        } else if new_ppr != existing_ppr || ppr_span.is_none() {
+        } else if changed || (tracker.is_none() && (new_ppr != existing_ppr || ppr_span.is_none()))
+        {
             if let Some(sp) = ppr_span {
                 patches.replace(sp, new_ppr);
             } else if para_xml.ends_with("/>") {
@@ -1688,6 +1877,31 @@ pub fn format_para_with_clear_tabs(
     spec: &ParaFormatSpec,
     clear_tabs: bool,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_para_with_clear_tabs_tracked(doc_xml, index, scope, spec, clear_tabs, None)
+}
+
+/// Applies paragraph formatting with optional `<w:tabs>` removal and optional
+/// `<w:pPrChange>` Track Changes emission when `track` is `Some`.
+pub fn format_para_with_clear_tabs_tracked(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_para_with_clear_tabs_tracker(doc_xml, index, scope, spec, clear_tabs, tracker.as_mut())
+}
+
+fn format_para_with_clear_tabs_tracker(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
@@ -1695,13 +1909,14 @@ pub fn format_para_with_clear_tabs(
     }
     let target_indices = resolve_scope(index, scope)?;
     let mut patches = PatchSet::new();
-    let (rep, _) = format_para_with_clear_tabs_into_patches(
+    let (rep, _) = format_para_with_clear_tabs_into_patches_with_track(
         doc_xml,
         index,
         &target_indices,
         spec,
         clear_tabs,
         &mut patches,
+        tracker,
     )?;
 
     let updated = if patches.is_empty() {
@@ -1712,17 +1927,22 @@ pub fn format_para_with_clear_tabs(
     Ok((updated, rep))
 }
 
-fn patch_ppr_xml_with_opts(
+fn patch_ppr_xml_with_opts_and_track(
     existing_ppr: &str,
     spec: &ParaFormatSpec,
     clear_tabs: bool,
-) -> Result<String, ReviewError> {
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
         ));
     }
     let (_, mut children) = parse_direct_children(existing_ppr, "w:pPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
 
     if clear_tabs {
         children.retain(|c| c.name != "w:tabs");
@@ -1906,8 +2126,20 @@ fn patch_ppr_xml_with_opts(
         }
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::PPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::PPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:pPrChange", change_xml, ppr_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("<w:pPr>{inner}</w:pPr>"))
+    Ok((format!("<w:pPr>{inner}</w:pPr>"), changed))
 }
 
 fn find_inline_outline_lvl_spans(
@@ -2145,6 +2377,25 @@ pub fn format_page(
     doc_xml: &str,
     spec: &PageLayoutSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_page_with_track(doc_xml, spec, None)
+}
+
+/// Surgically updates `<w:sectPr>` page layout with optional `<w:sectPrChange>`
+/// Track Changes emission when `track` is `Some`.
+pub fn format_page_with_track(
+    doc_xml: &str,
+    spec: &PageLayoutSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_page_with_tracker(doc_xml, spec, tracker.as_mut())
+}
+
+pub(crate) fn format_page_with_tracker(
+    doc_xml: &str,
+    spec: &PageLayoutSpec,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     let spans = find_sect_pr_spans(doc_xml)?;
     if spans.is_empty() {
         return Err(ReviewError::Edit(
@@ -2153,27 +2404,41 @@ pub fn format_page(
     }
 
     let mut patches = PatchSet::new();
+    let mut updated_sections = 0usize;
     for sp in &spans {
         let existing = sp.slice(doc_xml);
-        let new_sect = patch_sect_pr_xml(existing, spec)?;
-        patches.replace(*sp, new_sect);
+        let (new_sect, changed) =
+            patch_sect_pr_xml_with_track(existing, spec, tracker.as_deref_mut())?;
+        if tracker.is_none() || changed {
+            patches.replace(*sp, new_sect);
+            updated_sections += 1;
+        }
     }
 
-    let updated = patches.apply(doc_xml)?;
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
     Ok((
         updated,
         FormatReport {
             action: "format_page".to_string(),
-            items_updated: spans.len(),
+            items_updated: updated_sections,
         },
     ))
 }
 
-pub(crate) fn patch_sect_pr_xml(
+pub(crate) fn patch_sect_pr_xml_with_track(
     existing_sect: &str,
     spec: &PageLayoutSpec,
-) -> Result<String, ReviewError> {
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
 
     if spec.paper.is_some() || spec.orientation.is_some() {
         let mut attrs = children
@@ -2442,14 +2707,37 @@ pub(crate) fn patch_sect_pr_xml(
         upsert_ranked_elem(&mut children, "w:docGrid", attrs, sect_rank);
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::SectPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::SectPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:sectPrChange", change_xml, sect_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("{open_tag}{inner}</w:sectPr>"))
+    Ok((format!("{open_tag}{inner}</w:sectPr>"), changed))
 }
 
 /// Applies an opinionated, lossless academic typography preset.
 pub fn format_preset(
     doc_xml: &str,
     preset: FormatPreset,
+) -> Result<(String, FormatReport), ReviewError> {
+    format_preset_with_track(doc_xml, preset, None)
+}
+
+/// Applies an opinionated, lossless academic typography preset with optional
+/// Track Changes property-revision emission (`<w:rPrChange>`, `<w:pPrChange>`,
+/// `<w:sectPrChange>`) when `track` is `Some`.
+pub fn format_preset_with_track(
+    doc_xml: &str,
+    preset: FormatPreset,
+    track: Option<&FormatTrackOptions>,
 ) -> Result<(String, FormatReport), ReviewError> {
     let (text_spec, para_spec, page_spec) = match preset {
         FormatPreset::NatureManuscript => (
@@ -2523,14 +2811,22 @@ pub fn format_preset(
         ),
     };
 
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
     let idx1 = DocumentIndex::parse(doc_xml)?;
     let scope = ParaScope::All {
         include_tables: false,
     };
-    let (d1, r1) = format_text(doc_xml, &idx1, &scope, &text_spec)?;
+    let (d1, r1) = format_text_with_tracker(doc_xml, &idx1, &scope, &text_spec, tracker.as_mut())?;
     let idx2 = DocumentIndex::parse(&d1)?;
-    let (d2, r2) = format_para(&d1, &idx2, &scope, &para_spec)?;
-    let (d3, r3) = format_page(&d2, &page_spec)?;
+    let (d2, r2) = format_para_with_clear_tabs_tracker(
+        &d1,
+        &idx2,
+        &scope,
+        &para_spec,
+        false,
+        tracker.as_mut(),
+    )?;
+    let (d3, r3) = format_page_with_tracker(&d2, &page_spec, tracker.as_mut())?;
 
     Ok((
         d3,
@@ -4800,5 +5096,91 @@ mod tests {
         assert!(pos("<w:rtlGutter/>") < doc_grid_pos, "{updated}");
         assert!(doc_grid_pos < pos("<w:printerSettings "), "{updated}");
         assert!(doc_grid_pos < pos("<w:customUnknown/>"), "{updated}");
+    }
+
+    #[test]
+    fn format_text_isolates_vml_pict_and_drawing_textbox_runs_and_fields() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:v="urn:schemas-microsoft-com:vml" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+            r#"<w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:pict><v:rect><v:textbox><w:txbxContent><w:p>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>Legacy box</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin">ignored</w:fldChar></w:r>"#,
+            r#"</w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r>"#,
+            r#"<w:r><w:t>Outer after VML</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:drawing><wp:inline><wps:txbx><w:txbxContent><w:p>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>Drawing box</w:t></w:r>"#,
+            r#"</w:p></w:txbxContent></wps:txbx></wp:inline></w:drawing></w:r>"#,
+            r#"<w:r><w:pict/></w:r><w:r><w:object/></w:r><w:r><w:ruby/></w:r>"#,
+            r#"<w:r><w:t>Outer after Drawing</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let spec = TextFormatSpec {
+            font: Some("Arial".to_string()),
+            ..Default::default()
+        };
+
+        let (all_updated, all_rep) = format_text(
+            doc,
+            &idx,
+            &ParaScope::All {
+                include_tables: false,
+            },
+            &spec,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_part_xml(&all_updated).unwrap();
+        assert_eq!(all_rep.items_updated, 4);
+        assert!(all_updated.contains("Outer after VML"));
+        assert!(all_updated.contains("Outer after Drawing"));
+
+        let (single_updated, single_rep) =
+            format_text(doc, &idx, &ParaScope::Single(ParaSelector::Index(0)), &spec).unwrap();
+        wordx_span::verify_well_formed_part_xml(&single_updated).unwrap();
+        assert_eq!(single_rep.items_updated, 1);
+        assert!(
+            single_updated.contains(r#"<w:rPr><w:b/></w:rPr>"#),
+            "outer paragraph scope must not mutate inner VML textbox run: {single_updated}"
+        );
+    }
+
+    #[test]
+    fn format_para_preserves_preceding_comment_mentioning_ppr() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><!-- <w:pPr> old --><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>First</w:t></w:r></w:p>"#,
+            r#"<w:p><!-- <w:pPr/> hint --><w:r><w:t>Second</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let spec = ParaFormatSpec {
+            space_after_pt: Some(6.0),
+            ..Default::default()
+        };
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::All {
+                include_tables: false,
+            },
+            &spec,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_part_xml(&updated).unwrap();
+        assert_eq!(rep.items_updated, 2);
+        assert!(updated.contains("<!-- <w:pPr> old -->"));
+        assert!(updated.contains("<!-- <w:pPr/> hint -->"));
+        assert_eq!(updated.matches(r#"w:after="120""#).count(), 2);
     }
 }

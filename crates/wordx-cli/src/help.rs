@@ -89,14 +89,21 @@ pub(crate) fn render_grouped_root_help(cmd: &Command) -> String {
     let _ = writeln!(out, "\nOptions:");
     let _ = writeln!(
         out,
-        "      --diff        Print diff preview before committing or during --dry-run"
+        "      --diff           Print diff preview before committing or during --dry-run"
     );
     let _ = writeln!(
         out,
-        "      --no-backup   Skip creating or updating the rolling session backup"
+        "      --no-backup      Skip creating or updating the rolling session backup"
     );
-    let _ = writeln!(out, "  -h, --help        Print help");
-    let _ = writeln!(out, "  -V, --version     Print version");
+    let _ = writeln!(
+        out,
+        "      --ignore-config  Ignore user config.toml and use built-in defaults"
+    );
+    let _ = writeln!(out, "  -h, --help           Print help");
+    let _ = writeln!(out, "  -V, --version        Print version");
+    if let Some(after_help) = cmd.get_after_help() {
+        let _ = writeln!(out, "\n{after_help}");
+    }
     let _ = writeln!(
         out,
         "\nRun `{} <COMMAND> --help` for options and technical OOXML details.",

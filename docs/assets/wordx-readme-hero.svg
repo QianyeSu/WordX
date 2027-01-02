@@ -29,18 +29,19 @@
   <text x="48" y="96" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#60A5FA">TERMINAL · CLI &amp; MCP</text>
   <line x1="48" y1="108" x2="572" y2="108" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
 
-  <text x="48" y="138" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx outline paper.docx --json</text>
-  <text x="48" y="162" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  3 sections · 184 paras · 4 figures · SHA-256 9f4c...e18a</text>
+  <text x="48" y="132" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx outline paper.docx --json</text>
+  <text x="48" y="152" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  3 sections · 184 paras · 4 figures · SHA-256 9f4c...e18a</text>
 
-  <text x="48" y="198" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx edit replace-text paper.docx --para id:1A2B3C4D \</text>
-  <text x="48" y="220" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">    --old "weak trend" --new "rate $\Delta\alpha$ (*p* &lt; 0.01)" --track</text>
+  <text x="48" y="182" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx edit replace-text paper.docx --para id:1A2B3C4D \</text>
+  <text x="48" y="202" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">    --old "weak trend" --new "rate $\Delta\alpha$ (*p* &lt; 0.01)" --track</text>
 
-  <text x="48" y="256" font-family="Menlo, Monaco, monospace" font-size="12.5" fill="#f2f1ee">$ wordx cite inject paper.docx --anchor "solver" --keys ABCD1234</text>
-  <text x="48" y="280" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  zotero.sqlite (mode=ro) -&gt; ADDIN ZOTERO_ITEM CSL_CITATION</text>
+  <text x="48" y="232" font-family="Menlo, Monaco, monospace" font-size="12.5" fill="#f2f1ee">$ wordx cite inject paper.docx --anchor "solver" --keys ABCD1234</text>
+  <text x="48" y="252" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  zotero.sqlite (mode=ro) -&gt; ADDIN ZOTERO_ITEM CSL_CITATION</text>
 
-  <text x="48" y="316" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx validate paper.docx --profile nature --json</text>
-  <rect x="48" y="330" width="236" height="28" rx="4" fill="#143224" stroke="#4cc38a" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="62" y="349" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#4cc38a">ok: true · part_errors: []</text>
+  <text x="48" y="282" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx validate paper.docx --json</text>
+  <text x="48" y="304" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx lint paper.docx --profile nature --json</text>
+  <rect x="48" y="322" width="236" height="28" rx="4" fill="#143224" stroke="#4cc38a" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="62" y="341" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#4cc38a">ok: true · part_errors: []</text>
 
   <!-- Right Pane: Crisp Manuscript Card -->
   <rect x="612" y="68" width="560" height="308" rx="8" fill="#faf9f6" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.2"/>
