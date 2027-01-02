@@ -15,12 +15,14 @@ use wordx_cite::{
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::scaffold::{
-    NewDocCoreMetadata, NewDocExtOptions, build_scaffold_bytes_with_ext_opts,
+    NewDocCoreMetadata, NewDocExtOptions, apply_core_metadata_to_pkg,
+    build_scaffold_bytes_with_ext_opts,
 };
 use wordx_pkg::{
     DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset,
     RestoreBackupReport, SaveOptions, SaveReport, create_new_docx, decode_xml_bytes_to_string,
-    instantiate_from_dotx, resolve_rel_target_checked, restore_session_backup, sha256_file_hex,
+    instantiate_from_dotx, prepare_package_from_dotx, resolve_rel_target_checked,
+    restore_session_backup, sha256_file_hex,
 };
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
@@ -175,12 +177,14 @@ impl From<ProfileArg> for LintProfile {
     }
 }
 
-/// Semantic CLI exit codes (`0` = ok, `1` = runtime/I-O/parse/usage error,
-/// `2` = validation/lint threshold failure, `3` = `--if-match` SHA-256 conflict).
+/// Semantic CLI exit codes (`0` = ok, `1` = runtime/I-O/config error,
+/// `2` = validation/lint/parity-check failure, `3` = `--if-match` SHA-256 conflict,
+/// `4` = CLI usage/argument parse error).
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_RUNTIME_ERROR: u8 = 1;
 pub const EXIT_VALIDATION_OR_LINT_FAIL: u8 = 2;
 pub const EXIT_SHA256_CONFLICT: u8 = 3;
+pub const EXIT_USAGE_ERROR: u8 = 4;
 
 const VALIDATION_FAIL_MARKER: &str = "document validation failed";
 const LINT_THRESHOLD_PREFIX: &str = "lint threshold exceeded";
@@ -5321,7 +5325,7 @@ fn glob_base_dir(pattern: &str) -> PathBuf {
     }
 }
 
-fn is_non_lock_docx(path: &Path) -> bool {
+pub(crate) fn is_non_lock_docx(path: &Path) -> bool {
     let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -6606,6 +6610,90 @@ pub fn apply_new_from_dotx(
     })
 }
 
+fn read_markdown_source(md_path: Option<&Path>, md_inline: Option<&str>) -> Result<String, String> {
+    match (md_inline, md_path) {
+        (Some(s), None) => Ok(s.to_string()),
+        (None, Some(p)) => {
+            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+            decode_xml_bytes_to_string(&p.display().to_string(), bytes).map_err(|e| e.to_string())
+        }
+        _ => Err("specify exactly one Markdown source (from_md path or inline md)".into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_new_from_dotx_and_md(
+    dest: &Path,
+    dotx_path: &Path,
+    md_path: Option<&Path>,
+    md_inline: Option<&str>,
+    clear_body: bool,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+) -> Result<NewCliReport, String> {
+    if dest.exists() && !force {
+        return Err(format!(
+            "destination '{}' already exists (pass --force to overwrite)",
+            dest.display()
+        ));
+    }
+    let md_content = read_markdown_source(md_path, md_inline)?;
+    let mut prepared =
+        prepare_package_from_dotx(dotx_path, clear_body).map_err(|e| e.to_string())?;
+
+    let md_rep = {
+        let mut store = PkgStore(&mut prepared.package);
+        append_markdown_to_pkg_ext(
+            &mut store,
+            &md_content,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions {
+                    after: None,
+                    track_changes: false,
+                    author: author.unwrap_or("wordx").to_string(),
+                    date_iso: None,
+                },
+                no_trailing_empty_para: clear_body,
+                apply_frontmatter_to_core: true,
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    apply_core_metadata_to_pkg(
+        &mut prepared.package,
+        &NewDocCoreMetadata {
+            title: title.map(str::to_string),
+            creator: author.map(str::to_string),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let save_rep = commit_package(
+        &mut prepared.package,
+        dest,
+        dest,
+        false,
+        CommitOptions {
+            session_backup: false,
+            ..Default::default()
+        },
+    )?
+    .ok_or_else(|| "unexpected dry-run result while writing new .docx".to_string())?;
+
+    Ok(NewCliReport {
+        path: save_rep.destination.display().to_string(),
+        preset: "dotx".to_string(),
+        paper: prepared.paper,
+        bytes_written: save_rep.bytes_written,
+        sha256_before: save_rep.sha256_before,
+        sha256_after: save_rep.sha256_after,
+        markdown: Some(md_rep),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_new_from_md(
     dest: &Path,
@@ -6623,15 +6711,7 @@ pub fn apply_new_from_md(
             dest.display()
         ));
     }
-    let md_content = match (md_inline, md_path) {
-        (Some(s), None) => s.to_string(),
-        (None, Some(p)) => {
-            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
-            decode_xml_bytes_to_string(&p.display().to_string(), bytes)
-                .map_err(|e| e.to_string())?
-        }
-        _ => return Err("specify exactly one Markdown source (from_md path or inline md)".into()),
-    };
+    let md_content = read_markdown_source(md_path, md_inline)?;
 
     let preset = NewDocPreset::parse(preset_raw).map_err(|e| e.to_string())?;
     let paper = PaperPreset::parse(paper_raw).map_err(|e| e.to_string())?;
@@ -6708,13 +6788,21 @@ pub fn cmd_new_full(
     force: bool,
     json_out: bool,
 ) -> Result<(), String> {
-    if from_dotx.is_some() && from_md.is_some() {
-        return Err("cannot specify both --from-dotx and --from-md".to_string());
-    }
-    let rep = if let Some(dotx_path) = from_dotx {
-        apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
-    } else if let Some(md_path) = from_md {
-        apply_new_from_md(
+    let rep = match (from_dotx, from_md) {
+        (Some(dotx_path), Some(md_path)) => apply_new_from_dotx_and_md(
+            file,
+            dotx_path,
+            Some(md_path),
+            None,
+            clear_body,
+            title,
+            author,
+            force,
+        )?,
+        (Some(dotx_path), None) => {
+            apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
+        }
+        (None, Some(md_path)) => apply_new_from_md(
             file,
             Some(md_path),
             None,
@@ -6723,9 +6811,8 @@ pub fn cmd_new_full(
             title,
             author,
             force,
-        )?
-    } else {
-        apply_new(file, preset_raw, paper_raw, title, author, force)?
+        )?,
+        (None, None) => apply_new(file, preset_raw, paper_raw, title, author, force)?,
     };
     if json_out {
         println!(
@@ -8240,6 +8327,22 @@ mod tests {
             classify_error_exit_code("check-dir validation/lint failed: 2 file(s) failed"),
             EXIT_VALIDATION_OR_LINT_FAIL
         );
+        assert_eq!(
+            crate::doc_cmds::SyncFrontmatterError::ParityCheckFailed {
+                diverged: 1,
+                total: 2,
+            }
+            .exit_code(),
+            EXIT_VALIDATION_OR_LINT_FAIL
+        );
+        assert_eq!(
+            crate::doc_cmds::SyncFrontmatterError::Runtime(
+                "concurrent modification detected (expected sha256 'a', actual 'b')".to_string()
+            )
+            .exit_code(),
+            EXIT_SHA256_CONFLICT
+        );
+        assert_eq!(EXIT_USAGE_ERROR, 4);
         assert_eq!(
             classify_error_exit_code(
                 "concurrent modification detected (expected sha256 'a', actual 'b')"
@@ -12241,11 +12344,67 @@ fn find_libreoffice_soffice() -> Option<String> {
 
 /// Collects local environment diagnostics (`wordx doctor`) without modifying any files
 /// and with bounded 100ms network timeouts.
+#[cfg(test)]
 pub fn run_doctor_report() -> DoctorReport {
+    let config_path = crate::config::WordxConfig::config_file_path();
+    run_doctor_report_with_config(config_path.as_deref(), false)
+}
+
+/// Testable implementation of `run_doctor_report` accepting an explicit `config.toml` path
+/// and `--ignore-config` flag.
+pub fn run_doctor_report_with_config(
+    config_path: Option<&Path>,
+    ignore_config: bool,
+) -> DoctorReport {
     let mut checks = Vec::new();
 
+    // 0. config.toml syntax & readability check
+    let mut cfg_zotero_db_path: Option<PathBuf> = None;
+    if ignore_config {
+        checks.push(DoctorCheck {
+            name: "config_toml".to_string(),
+            ok: true,
+            status: "info".to_string(),
+            detail: "ignored via --ignore-config (using defaults)".to_string(),
+        });
+    } else if let Some(path) = config_path {
+        let disp = redact_home_path(&path.display().to_string());
+        match std::fs::metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => checks.push(DoctorCheck {
+                name: "config_toml".to_string(),
+                ok: true,
+                status: "info".to_string(),
+                detail: format!("not present at {disp} (using defaults)"),
+            }),
+            _ => match crate::config::WordxConfig::load_from_path(path) {
+                Ok(cfg) => {
+                    cfg_zotero_db_path = cfg.zotero_db_path;
+                    checks.push(DoctorCheck {
+                        name: "config_toml".to_string(),
+                        ok: true,
+                        status: "ok".to_string(),
+                        detail: format!("valid ({disp})"),
+                    });
+                }
+                Err(err) => checks.push(DoctorCheck {
+                    name: "config_toml".to_string(),
+                    ok: false,
+                    status: "error".to_string(),
+                    detail: redact_home_path(&err.to_string()),
+                }),
+            },
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "config_toml".to_string(),
+            ok: true,
+            status: "info".to_string(),
+            detail: "config path unavailable (using defaults)".to_string(),
+        });
+    }
+
     // 1. Zotero SQLite discovery + read-only check
-    match wordx_cite::zotero_db::discover_zotero_db(None, None) {
+    match wordx_cite::zotero_db::discover_zotero_db(None, cfg_zotero_db_path.as_deref()) {
         Ok(cand) => {
             let disp = redact_home_path(&cand.db_path.display().to_string());
             let source_disp = redact_home_path(&cand.source);
@@ -12354,8 +12513,9 @@ pub fn run_doctor_report() -> DoctorReport {
     }
 }
 
-pub fn cmd_doctor(json_out: bool) -> Result<(), String> {
-    let rep = run_doctor_report();
+pub fn cmd_doctor(json_out: bool, ignore_config: bool) -> Result<(), String> {
+    let config_path = crate::config::WordxConfig::config_file_path();
+    let rep = run_doctor_report_with_config(config_path.as_deref(), ignore_config);
     if json_out {
         println!(
             "{}",
@@ -12367,7 +12527,12 @@ pub fn cmd_doctor(json_out: bool) -> Result<(), String> {
             rep.version, rep.os, rep.arch, rep.mcp_tools_count
         );
         for c in &rep.checks {
-            println!("  [{:<11}] {:<20} {}", c.status, c.name, c.detail);
+            println!(
+                "  [{:<11}] {:<20} {}",
+                c.status,
+                c.name,
+                crate::output::escape_terminal_multiline(&c.detail)
+            );
         }
     }
     Ok(())
@@ -12376,6 +12541,63 @@ pub fn cmd_doctor(json_out: bool) -> Result<(), String> {
 #[cfg(test)]
 mod lint_scan_tests {
     use super::*;
+
+    #[test]
+    fn doctor_checks_config_toml_health_and_respects_custom_zotero_db_path() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_doctor_config");
+        let dir = _dir_guard.path();
+
+        // 1. Broken TOML reports config_toml as error and still completes remaining checks
+        let bad_cfg = dir.join("broken_config.toml");
+        std::fs::write(&bad_cfg, "author = [unclosed\n").unwrap();
+        let bad_rep = run_doctor_report_with_config(Some(&bad_cfg), false);
+        assert_eq!(bad_rep.checks[0].name, "config_toml");
+        assert!(!bad_rep.checks[0].ok);
+        assert_eq!(bad_rep.checks[0].status, "error");
+        assert!(bad_rep.checks[0].detail.contains("broken_config.toml"));
+        assert!(bad_rep.checks.iter().any(|c| c.name == "zotero_sqlite"));
+        assert!(bad_rep.checks.iter().any(|c| c.name == "temp_dir" && c.ok));
+
+        // 2. Valid config.toml with custom zotero_db_path reports both config_toml and zotero_sqlite as ok
+        let zotero_db = dir.join("zotero.sqlite");
+        {
+            let conn = rusqlite::Connection::open_with_flags(
+                &zotero_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, libraryID INT, dateModified TEXT);",
+            )
+            .unwrap();
+        }
+        let good_cfg = dir.join("good_config.toml");
+        let escaped_db = zotero_db.display().to_string().replace('\\', "\\\\");
+        std::fs::write(
+            &good_cfg,
+            format!("author = \"Dr. Lin\"\nzotero_db_path = \"{escaped_db}\"\n"),
+        )
+        .unwrap();
+        let good_rep = run_doctor_report_with_config(Some(&good_cfg), false);
+        assert_eq!(good_rep.checks[0].name, "config_toml");
+        assert!(good_rep.checks[0].ok);
+        assert_eq!(good_rep.checks[0].status, "ok");
+        let zotero_chk = good_rep
+            .checks
+            .iter()
+            .find(|c| c.name == "zotero_sqlite")
+            .unwrap();
+        assert!(zotero_chk.ok, "zotero check: {zotero_chk:?}");
+        assert_eq!(zotero_chk.status, "ok");
+
+        // 3. Missing config.toml reports info and ok=true
+        let missing_cfg = dir.join("missing_config.toml");
+        let missing_rep = run_doctor_report_with_config(Some(&missing_cfg), false);
+        assert_eq!(missing_rep.checks[0].name, "config_toml");
+        assert!(missing_rep.checks[0].ok);
+        assert_eq!(missing_rep.checks[0].status, "info");
+    }
 
     fn build_sample_lint_package() -> DocxPackage {
         let empty_zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
@@ -12499,6 +12721,200 @@ mod lint_scan_tests {
             scan_counts.inline_para_ppr_scans, 0,
             "scoped lint must not re-parse per-paragraph <w:pPr>"
         );
+    }
+
+    #[test]
+    fn new_from_dotx_and_md_clear_body_preserve_body_metadata_and_macro_guard() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_dotx_md_compose");
+        let dir = _dir_guard.path();
+        let dotx_path = dir.join("corporate.dotx");
+        let dotm_path = dir.join("corporate.dotm");
+        let vba_dotx = dir.join("corporate_vba.dotx");
+        let md_path = dir.join("report.md");
+        let out_clear = dir.join("out_clear.docx");
+        let out_keep = dir.join("out_keep.docx");
+        let out_cli = dir.join("out_cli.docx");
+        let out_blocked = dir.join("out_blocked.docx");
+
+        let base_bytes = wordx_pkg::build_scaffold_bytes(&NewDocOptions {
+            preset: NewDocPreset::Blank,
+            paper: PaperPreset::Letter,
+            title: Some("Template Default Title".to_string()),
+            author: Some("Template Default Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut tpl = DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = tpl
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
+        tpl.set_part_string("[Content_Types].xml", &ct);
+        tpl.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Corporate Header</w:t></w:r></w:p></w:hdr>"#,
+        );
+        tpl.set_part_string(
+            "word/footer1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Corporate Footer</w:t></w:r></w:p></w:ftr>"#,
+        );
+        let doc = tpl.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr",
+            "<w:p><w:r><w:t>Template Cover Page</w:t></w:r></w:p><w:sectPr",
+        );
+        tpl.set_part_string("word/document.xml", &doc);
+        tpl.save_atomic(&dotx_path, SaveOptions::default()).unwrap();
+        std::fs::copy(&dotx_path, &dotm_path).unwrap();
+
+        tpl.set_part_bytes("word/vbaProject.bin", vec![0xD0, 0xCF, 0x11, 0xE0]);
+        tpl.save_atomic(&vba_dotx, SaveOptions::default()).unwrap();
+
+        let md = concat!(
+            "---\n",
+            "title: Frontmatter Title\n",
+            "author: Frontmatter Author\n",
+            "keywords: branded, quarterly\n",
+            "---\n\n",
+            "# Executive Summary\n\n",
+            "Key metric $\\alpha = 1$ with a note[^1].\n\n",
+            "> Quoted insight.\n\n",
+            "```rust\nlet x = 42;\n```\n\n",
+            "- First item\n",
+            "- Second item\n\n",
+            "| Metric | Value |\n",
+            "| :--- | ---: |\n",
+            "| Growth | 12% |\n\n",
+            "[^1]: Footnote detail.\n",
+        );
+        std::fs::write(&md_path, md).unwrap();
+
+        // 1. clear_body = true: replaces sample body cleanly, explicit title overrides frontmatter,
+        //    omitted author falls back to frontmatter.
+        let rep_clear = apply_new_from_dotx_and_md(
+            &out_clear,
+            &dotx_path,
+            Some(&md_path),
+            None,
+            true,
+            Some("Explicit CLI Title"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep_clear.preset, "dotx");
+        assert_eq!(rep_clear.paper, "letter");
+        assert!(rep_clear.sha256_before.is_none());
+        assert!(!rep_clear.sha256_after.is_empty());
+        let md_rep = rep_clear.markdown.as_ref().unwrap();
+        assert!(md_rep.base.paragraphs_inserted >= 4);
+        assert_eq!(md_rep.base.tables_inserted, 1);
+        assert_eq!(md_rep.footnotes_inserted, 1);
+
+        let pkg_clear = DocxPackage::open(&out_clear).unwrap();
+        assert!(pkg_clear.has_part("word/header1.xml"));
+        assert!(pkg_clear.has_part("word/footer1.xml"));
+        let clear_doc = pkg_clear.read_part_string("word/document.xml").unwrap();
+        assert!(!clear_doc.contains("Template Cover Page"));
+        assert!(clear_doc.contains("Executive Summary"));
+        let clear_idx = DocumentIndex::parse(&clear_doc).unwrap();
+        assert_eq!(
+            clear_idx.paragraphs.first().unwrap().plain_text.trim(),
+            "Executive Summary"
+        );
+        assert!(
+            !clear_idx
+                .paragraphs
+                .last()
+                .unwrap()
+                .plain_text
+                .trim()
+                .is_empty()
+        );
+        let clear_core = pkg_clear.read_part_string("docProps/core.xml").unwrap();
+        assert!(clear_core.contains("<dc:title>Explicit CLI Title</dc:title>"));
+        assert!(clear_core.contains("<dc:creator>Frontmatter Author</dc:creator>"));
+        assert!(clear_core.contains("<cp:keywords>branded, quarterly</cp:keywords>"));
+        let val_clear = build_validate_report(&out_clear).unwrap();
+        assert!(val_clear.ok, "clear_body dotx+md invalid: {val_clear:?}");
+
+        // 2. clear_body = false: preserves cover page and appends Markdown before <w:sectPr>.
+        std::fs::copy(&out_clear, &out_keep).unwrap();
+        let rep_keep = apply_new_from_dotx_and_md(
+            &out_keep,
+            &dotx_path,
+            None,
+            Some("# Appended Section\n\nBody text after cover.\n"),
+            false,
+            None,
+            Some("Explicit Author"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_keep.sha256_before.as_deref(),
+            Some(rep_clear.sha256_after.as_str())
+        );
+        assert_ne!(rep_keep.sha256_after, rep_clear.sha256_after);
+        let pkg_keep = DocxPackage::open(&out_keep).unwrap();
+        let keep_doc = pkg_keep.read_part_string("word/document.xml").unwrap();
+        let cover_pos = keep_doc.find("Template Cover Page").unwrap();
+        let appended_pos = keep_doc.find("Appended Section").unwrap();
+        let sect_pos = keep_doc.find("<w:sectPr").unwrap();
+        assert!(cover_pos < appended_pos && appended_pos < sect_pos);
+        let keep_core = pkg_keep.read_part_string("docProps/core.xml").unwrap();
+        assert!(keep_core.contains("<dc:title>Template Default Title</dc:title>"));
+        assert!(keep_core.contains("<dc:creator>Explicit Author</dc:creator>"));
+        let val_keep = build_validate_report(&out_keep).unwrap();
+        assert!(val_keep.ok, "keep_body dotx+md invalid: {val_keep:?}");
+
+        // 3. cmd_new_full dispatches combined --from-dotx + --from-md without mutual-exclusion error.
+        cmd_new_full(
+            &out_cli,
+            "blank",
+            Some(&dotx_path),
+            Some(&md_path),
+            true,
+            "a4",
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(build_validate_report(&out_cli).unwrap().ok);
+
+        // 4. Macro-enabled .dotm and VBA-containing .dotx still fail and write no output file.
+        assert!(
+            apply_new_from_dotx_and_md(
+                &out_blocked,
+                &dotm_path,
+                Some(&md_path),
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(!out_blocked.exists());
+        assert!(
+            apply_new_from_dotx_and_md(
+                &out_blocked,
+                &vba_dotx,
+                Some(&md_path),
+                None,
+                true,
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(!out_blocked.exists());
     }
 
     #[test]

@@ -10,9 +10,10 @@ use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::ooxml_props::{
     XmlChildElem, parse_direct_children, ppr_rank, render_empty_tag, rpr_rank, sect_rank,
-    upsert_attr, upsert_ranked_elem,
+    upsert_attr, upsert_ranked_elem, upsert_ranked_raw_elem,
 };
 use crate::sanitize::resolve_rel_target;
+use crate::track::{FormatTrackOptions, PropChangeKind, TrackChangeBuilder, prop_children_changed};
 
 /// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
 /// typographic names (`初号`..`小六`) into Word half-points (`sz` = `pt * 2`).
@@ -1128,6 +1129,21 @@ pub fn format_text_into_patches(
     spec: &TextFormatSpec,
     patches: &mut PatchSet,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
+    format_text_into_patches_with_track(doc_xml, index, target_indices, spec, patches, None)
+}
+
+/// Appends character-level formatting (`<w:rPr>`) patches for `target_indices`
+/// into `patches`, emitting `<w:rPrChange>` revisions when `tracker` is `Some`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_text_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    target_indices: &[usize],
+    spec: &TextFormatSpec,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     let mut updated_runs = 0usize;
     let mut modified_paras = Vec::new();
 
@@ -1430,10 +1446,17 @@ pub fn format_text_into_patches(
                                         .rpr_span
                                         .map(|sp| sp.slice(doc_xml))
                                         .unwrap_or("<w:rPr/>");
-                                    let new_rpr = patch_rpr_xml(existing_rpr, spec)?;
+                                    let (new_rpr, changed) = patch_rpr_xml_with_track(
+                                        existing_rpr,
+                                        spec,
+                                        tracker.as_deref_mut(),
+                                    )?;
                                     if r.rpr_span.is_none() && new_rpr == "<w:rPr></w:rPr>" {
                                         // Clearing absent attributes should not insert empty <w:rPr>.
-                                    } else if new_rpr != existing_rpr || r.rpr_span.is_none() {
+                                    } else if changed
+                                        || (tracker.is_none()
+                                            && (new_rpr != existing_rpr || r.rpr_span.is_none()))
+                                    {
                                         if let Some(sp) = r.rpr_span {
                                             patches.replace(sp, new_rpr);
                                         } else {
@@ -1473,9 +1496,39 @@ pub fn format_text(
     scope: &ParaScope,
     spec: &TextFormatSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_text_with_track(doc_xml, index, scope, spec, None)
+}
+
+/// Surgically updates character-level formatting (`<w:rPr>`) with optional
+/// `<w:rPrChange>` Track Changes emission when `track` is `Some`.
+pub fn format_text_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_text_with_tracker(doc_xml, index, scope, spec, tracker.as_mut())
+}
+
+fn format_text_with_tracker(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     let target_indices = resolve_scope(index, scope)?;
     let mut patches = PatchSet::new();
-    let (rep, _) = format_text_into_patches(doc_xml, index, &target_indices, spec, &mut patches)?;
+    let (rep, _) = format_text_into_patches_with_track(
+        doc_xml,
+        index,
+        &target_indices,
+        spec,
+        &mut patches,
+        tracker,
+    )?;
 
     let updated = if patches.is_empty() {
         doc_xml.to_string()
@@ -1489,7 +1542,19 @@ pub(crate) fn patch_rpr_xml(
     existing_rpr: &str,
     spec: &TextFormatSpec,
 ) -> Result<String, ReviewError> {
+    Ok(patch_rpr_xml_with_track(existing_rpr, spec, None)?.0)
+}
+
+pub(crate) fn patch_rpr_xml_with_track(
+    existing_rpr: &str,
+    spec: &TextFormatSpec,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     let (_, mut children) = parse_direct_children(existing_rpr, "w:rPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
     let is_super = children.iter().any(|c| {
         c.name == "w:vertAlign"
             && c.attrs
@@ -1605,8 +1670,20 @@ pub(crate) fn patch_rpr_xml(
         children.retain(|c| c.name != "w:spacing" && c.name != "w:w");
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::RPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::RPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:rPrChange", change_xml, rpr_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("<w:rPr>{inner}</w:rPr>"))
+    Ok((format!("<w:rPr>{inner}</w:rPr>"), changed))
 }
 
 fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
@@ -1668,7 +1745,15 @@ pub fn format_para_into_patches(
     spec: &ParaFormatSpec,
     patches: &mut PatchSet,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
-    format_para_with_clear_tabs_into_patches(doc_xml, index, target_indices, spec, false, patches)
+    format_para_with_clear_tabs_into_patches_with_track(
+        doc_xml,
+        index,
+        target_indices,
+        spec,
+        false,
+        patches,
+        None,
+    )
 }
 
 /// Appends paragraph-level formatting (`<w:pPr>`) patches with optional `<w:tabs>`
@@ -1682,6 +1767,30 @@ pub fn format_para_with_clear_tabs_into_patches(
     spec: &ParaFormatSpec,
     clear_tabs: bool,
     patches: &mut PatchSet,
+) -> Result<(FormatReport, Vec<usize>), ReviewError> {
+    format_para_with_clear_tabs_into_patches_with_track(
+        doc_xml,
+        index,
+        target_indices,
+        spec,
+        clear_tabs,
+        patches,
+        None,
+    )
+}
+
+/// Appends paragraph-level formatting (`<w:pPr>`) patches with optional `<w:tabs>`
+/// removal into `patches`, emitting `<w:pPrChange>` revisions when `tracker` is `Some`.
+///
+/// Returns `(report, modified_para_indices)`.
+pub fn format_para_with_clear_tabs_into_patches_with_track(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    target_indices: &[usize],
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    patches: &mut PatchSet,
+    mut tracker: Option<&mut TrackChangeBuilder>,
 ) -> Result<(FormatReport, Vec<usize>), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
@@ -1712,10 +1821,16 @@ pub fn format_para_with_clear_tabs_into_patches(
             (None, "<w:pPr/>".to_string())
         };
 
-        let new_ppr = patch_ppr_xml_with_opts(&existing_ppr, spec, clear_tabs)?;
+        let (new_ppr, changed) = patch_ppr_xml_with_opts_and_track(
+            &existing_ppr,
+            spec,
+            clear_tabs,
+            tracker.as_deref_mut(),
+        )?;
         if ppr_span.is_none() && new_ppr == "<w:pPr></w:pPr>" {
             // Clearing absent paragraph properties should not insert empty <w:pPr>.
-        } else if new_ppr != existing_ppr || ppr_span.is_none() {
+        } else if changed || (tracker.is_none() && (new_ppr != existing_ppr || ppr_span.is_none()))
+        {
             if let Some(sp) = ppr_span {
                 patches.replace(sp, new_ppr);
             } else if para_xml.ends_with("/>") {
@@ -1762,6 +1877,31 @@ pub fn format_para_with_clear_tabs(
     spec: &ParaFormatSpec,
     clear_tabs: bool,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_para_with_clear_tabs_tracked(doc_xml, index, scope, spec, clear_tabs, None)
+}
+
+/// Applies paragraph formatting with optional `<w:tabs>` removal and optional
+/// `<w:pPrChange>` Track Changes emission when `track` is `Some`.
+pub fn format_para_with_clear_tabs_tracked(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_para_with_clear_tabs_tracker(doc_xml, index, scope, spec, clear_tabs, tracker.as_mut())
+}
+
+fn format_para_with_clear_tabs_tracker(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+    clear_tabs: bool,
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
@@ -1769,13 +1909,14 @@ pub fn format_para_with_clear_tabs(
     }
     let target_indices = resolve_scope(index, scope)?;
     let mut patches = PatchSet::new();
-    let (rep, _) = format_para_with_clear_tabs_into_patches(
+    let (rep, _) = format_para_with_clear_tabs_into_patches_with_track(
         doc_xml,
         index,
         &target_indices,
         spec,
         clear_tabs,
         &mut patches,
+        tracker,
     )?;
 
     let updated = if patches.is_empty() {
@@ -1786,17 +1927,22 @@ pub fn format_para_with_clear_tabs(
     Ok((updated, rep))
 }
 
-fn patch_ppr_xml_with_opts(
+fn patch_ppr_xml_with_opts_and_track(
     existing_ppr: &str,
     spec: &ParaFormatSpec,
     clear_tabs: bool,
-) -> Result<String, ReviewError> {
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     if spec.first_line.is_some() && spec.hanging.is_some() {
         return Err(ReviewError::Edit(
             "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
         ));
     }
     let (_, mut children) = parse_direct_children(existing_ppr, "w:pPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
 
     if clear_tabs {
         children.retain(|c| c.name != "w:tabs");
@@ -1980,8 +2126,20 @@ fn patch_ppr_xml_with_opts(
         }
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::PPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::PPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:pPrChange", change_xml, ppr_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("<w:pPr>{inner}</w:pPr>"))
+    Ok((format!("<w:pPr>{inner}</w:pPr>"), changed))
 }
 
 fn find_inline_outline_lvl_spans(
@@ -2219,6 +2377,25 @@ pub fn format_page(
     doc_xml: &str,
     spec: &PageLayoutSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    format_page_with_track(doc_xml, spec, None)
+}
+
+/// Surgically updates `<w:sectPr>` page layout with optional `<w:sectPrChange>`
+/// Track Changes emission when `track` is `Some`.
+pub fn format_page_with_track(
+    doc_xml: &str,
+    spec: &PageLayoutSpec,
+    track: Option<&FormatTrackOptions>,
+) -> Result<(String, FormatReport), ReviewError> {
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
+    format_page_with_tracker(doc_xml, spec, tracker.as_mut())
+}
+
+pub(crate) fn format_page_with_tracker(
+    doc_xml: &str,
+    spec: &PageLayoutSpec,
+    mut tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, FormatReport), ReviewError> {
     let spans = find_sect_pr_spans(doc_xml)?;
     if spans.is_empty() {
         return Err(ReviewError::Edit(
@@ -2227,27 +2404,41 @@ pub fn format_page(
     }
 
     let mut patches = PatchSet::new();
+    let mut updated_sections = 0usize;
     for sp in &spans {
         let existing = sp.slice(doc_xml);
-        let new_sect = patch_sect_pr_xml(existing, spec)?;
-        patches.replace(*sp, new_sect);
+        let (new_sect, changed) =
+            patch_sect_pr_xml_with_track(existing, spec, tracker.as_deref_mut())?;
+        if tracker.is_none() || changed {
+            patches.replace(*sp, new_sect);
+            updated_sections += 1;
+        }
     }
 
-    let updated = patches.apply(doc_xml)?;
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
     Ok((
         updated,
         FormatReport {
             action: "format_page".to_string(),
-            items_updated: spans.len(),
+            items_updated: updated_sections,
         },
     ))
 }
 
-pub(crate) fn patch_sect_pr_xml(
+pub(crate) fn patch_sect_pr_xml_with_track(
     existing_sect: &str,
     spec: &PageLayoutSpec,
-) -> Result<String, ReviewError> {
+    tracker: Option<&mut TrackChangeBuilder>,
+) -> Result<(String, bool), ReviewError> {
     let (open_tag, mut children) = parse_direct_children(existing_sect, "w:sectPr")?;
+    let prior_raw: Vec<(String, String)> = children
+        .iter()
+        .map(|c| (c.name.clone(), c.raw_xml.clone()))
+        .collect();
 
     if spec.paper.is_some() || spec.orientation.is_some() {
         let mut attrs = children
@@ -2516,14 +2707,37 @@ pub(crate) fn patch_sect_pr_xml(
         upsert_ranked_elem(&mut children, "w:docGrid", attrs, sect_rank);
     }
 
+    let changed = prop_children_changed(
+        PropChangeKind::SectPr,
+        prior_raw.iter().map(|(n, r)| (n.as_str(), r.as_str())),
+        children
+            .iter()
+            .map(|c| (c.name.as_str(), c.raw_xml.as_str())),
+    );
+    if changed && let Some(tb) = tracker {
+        let change_xml = tb.build_prop_change_from_raw_children(PropChangeKind::SectPr, &prior_raw);
+        upsert_ranked_raw_elem(&mut children, "w:sectPrChange", change_xml, sect_rank);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
-    Ok(format!("{open_tag}{inner}</w:sectPr>"))
+    Ok((format!("{open_tag}{inner}</w:sectPr>"), changed))
 }
 
 /// Applies an opinionated, lossless academic typography preset.
 pub fn format_preset(
     doc_xml: &str,
     preset: FormatPreset,
+) -> Result<(String, FormatReport), ReviewError> {
+    format_preset_with_track(doc_xml, preset, None)
+}
+
+/// Applies an opinionated, lossless academic typography preset with optional
+/// Track Changes property-revision emission (`<w:rPrChange>`, `<w:pPrChange>`,
+/// `<w:sectPrChange>`) when `track` is `Some`.
+pub fn format_preset_with_track(
+    doc_xml: &str,
+    preset: FormatPreset,
+    track: Option<&FormatTrackOptions>,
 ) -> Result<(String, FormatReport), ReviewError> {
     let (text_spec, para_spec, page_spec) = match preset {
         FormatPreset::NatureManuscript => (
@@ -2597,14 +2811,22 @@ pub fn format_preset(
         ),
     };
 
+    let mut tracker = track.map(|t| t.builder_for_doc(doc_xml));
     let idx1 = DocumentIndex::parse(doc_xml)?;
     let scope = ParaScope::All {
         include_tables: false,
     };
-    let (d1, r1) = format_text(doc_xml, &idx1, &scope, &text_spec)?;
+    let (d1, r1) = format_text_with_tracker(doc_xml, &idx1, &scope, &text_spec, tracker.as_mut())?;
     let idx2 = DocumentIndex::parse(&d1)?;
-    let (d2, r2) = format_para(&d1, &idx2, &scope, &para_spec)?;
-    let (d3, r3) = format_page(&d2, &page_spec)?;
+    let (d2, r2) = format_para_with_clear_tabs_tracker(
+        &d1,
+        &idx2,
+        &scope,
+        &para_spec,
+        false,
+        tracker.as_mut(),
+    )?;
+    let (d3, r3) = format_page_with_tracker(&d2, &page_spec, tracker.as_mut())?;
 
     Ok((
         d3,

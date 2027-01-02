@@ -1223,17 +1223,26 @@ fn is_macro_or_activex_part_name(part_name: &str) -> bool {
         || base.starts_with("attachedtoolbars")
 }
 
-/// Instantiates a standalone `.docx` document from a `.dotx` Word template.
+/// In-memory `.docx` package prepared from a macro-free `.dotx` Word template.
+pub struct PreparedDotxPackage {
+    /// Prepared package with rewritten document content types, stripped `w:attachedTemplate`,
+    /// and optionally cleared body.
+    pub package: crate::DocxPackage,
+    /// Detected template paper size (`"a4"`, `"letter"`, or `"template"`).
+    pub paper: String,
+}
+
+/// Prepares an in-memory [`crate::DocxPackage`] from a macro-free `.dotx` Word template.
 ///
-/// Rewrites `[Content_Types].xml` template content types (`template.main+xml` -> `document.main+xml`),
+/// Rejects macro-enabled `.dotm` files and templates containing VBA/ActiveX parts, rewrites
+/// `[Content_Types].xml` template content types (`template.main+xml` -> `document.main+xml`),
 /// strips `<w:attachedTemplate>` from `word/settings.xml` and `word/_rels/settings.xml.rels`,
-/// optionally clears body blocks while keeping `<w:sectPr>` and styles/themes/headers intact,
-/// and rejects macro-enabled `.dotm` / `vbaProject.bin` templates.
-pub fn instantiate_from_dotx(
+/// detects the template paper size, and optionally clears body blocks while preserving
+/// `<w:sectPr>` and styles/themes/headers/footers.
+pub fn prepare_package_from_dotx(
     dotx_path: &Path,
-    out_path: &Path,
-    opts: &DotxInstantiateOpts,
-) -> Result<NewDocReport, PkgError> {
+    clear_body: bool,
+) -> Result<PreparedDotxPackage, PkgError> {
     if dotx_path
         .extension()
         .and_then(|s| s.to_str())
@@ -1307,13 +1316,32 @@ pub fn instantiate_from_dotx(
 
     let doc_xml = pkg.read_part_string("word/document.xml")?;
     let paper = detect_paper_from_doc_xml(&doc_xml);
-    if opts.clear_body {
+    if clear_body {
         let cleared_doc = clear_body_preserving_root_and_sectpr(&doc_xml)?;
         pkg.set_part_string("word/document.xml", &cleared_doc);
     }
 
+    Ok(PreparedDotxPackage {
+        package: pkg,
+        paper,
+    })
+}
+
+/// Instantiates a standalone `.docx` document from a `.dotx` Word template.
+///
+/// Rewrites `[Content_Types].xml` template content types (`template.main+xml` -> `document.main+xml`),
+/// strips `<w:attachedTemplate>` from `word/settings.xml` and `word/_rels/settings.xml.rels`,
+/// optionally clears body blocks while keeping `<w:sectPr>` and styles/themes/headers intact,
+/// and rejects macro-enabled `.dotm` / `vbaProject.bin` templates.
+pub fn instantiate_from_dotx(
+    dotx_path: &Path,
+    out_path: &Path,
+    opts: &DotxInstantiateOpts,
+) -> Result<NewDocReport, PkgError> {
+    let mut prepared = prepare_package_from_dotx(dotx_path, opts.clear_body)?;
+
     apply_core_metadata_to_pkg(
-        &mut pkg,
+        &mut prepared.package,
         &NewDocCoreMetadata {
             title: opts.title.clone(),
             creator: opts.author.clone(),
@@ -1321,7 +1349,7 @@ pub fn instantiate_from_dotx(
         },
     )?;
 
-    let save_rep = pkg.save_atomic(
+    let save_rep = prepared.package.save_atomic(
         out_path,
         crate::SaveOptions {
             session_backup: false,
@@ -1333,7 +1361,7 @@ pub fn instantiate_from_dotx(
     Ok(NewDocReport {
         path: out_path.to_path_buf(),
         preset: "dotx".to_string(),
-        paper,
+        paper: prepared.paper,
         bytes_written: save_rep.bytes_written,
         sha256_after: save_rep.sha256_after,
     })
@@ -2096,5 +2124,81 @@ mod tests {
         wordx_span::verify_well_formed_xml(&rels).unwrap();
         assert!(rels.contains(r#"<r:Relationship Id="rIdCore2""#));
         assert!(rels.ends_with("</r:Relationships>"));
+    }
+
+    #[test]
+    fn prepare_package_from_dotx_rewrites_in_memory_and_enforces_macro_guards() {
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_prepare_dotx_mem");
+        let dir = _dir_guard.path();
+        let dotx_path = dir.join("branded.dotx");
+        let dotm_path = dir.join("macro.dotm");
+        let vba_dotx = dir.join("sneaky_vba.dotx");
+
+        let base_bytes = build_scaffold_bytes(&NewDocOptions {
+            preset: NewDocPreset::Blank,
+            paper: PaperPreset::Letter,
+            title: Some("Template Title".to_string()),
+            author: Some("Template Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut pkg = DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
+        pkg.set_part_string("[Content_Types].xml", &ct);
+        pkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="rIdTpl"/></w:settings>"#,
+        );
+        let doc = pkg.read_part_string("word/document.xml").unwrap().replace(
+            "<w:sectPr",
+            "<w:p><w:r><w:t>Template Sample Paragraph</w:t></w:r></w:p><w:sectPr",
+        );
+        pkg.set_part_string("word/document.xml", &doc);
+        pkg.save_atomic(&dotx_path, crate::SaveOptions::default())
+            .unwrap();
+        fs::copy(&dotx_path, &dotm_path).unwrap();
+
+        pkg.set_part_bytes("word/vbaProject.bin", vec![0xD0, 0xCF, 0x11, 0xE0]);
+        pkg.save_atomic(&vba_dotx, crate::SaveOptions::default())
+            .unwrap();
+
+        let kept = prepare_package_from_dotx(&dotx_path, false).unwrap();
+        assert_eq!(kept.paper, "letter");
+        assert!(
+            kept.package
+                .read_part_string("[Content_Types].xml")
+                .unwrap()
+                .contains("wordprocessingml.document.main+xml")
+        );
+        assert!(
+            !kept
+                .package
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains("attachedTemplate")
+        );
+        assert!(
+            kept.package
+                .read_part_string("word/document.xml")
+                .unwrap()
+                .contains("Template Sample Paragraph")
+        );
+
+        let cleared = prepare_package_from_dotx(&dotx_path, true).unwrap();
+        let cleared_doc = cleared
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(!cleared_doc.contains("Template Sample Paragraph"));
+        assert!(cleared_doc.contains("<w:p/><w:sectPr"));
+
+        assert!(prepare_package_from_dotx(&dotm_path, true).is_err());
+        assert!(prepare_package_from_dotx(&vba_dotx, true).is_err());
     }
 }

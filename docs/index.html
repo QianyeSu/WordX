@@ -435,46 +435,46 @@
 
         <div class="section-body">
           <div class="section-head">
-            <h2 class="display-title" data-i18n="qs.title">Install in seconds. <span class="accent">Deploy anywhere.</span></h2>
-            <p class="section-lead" data-i18n="qs.lead">Prebuilt single-file binaries for macOS, Linux, and Windows, plus zero-build static documentation.</p>
+            <h2 class="display-title" data-i18n="qs.title">Install in seconds. <span class="accent">Run anywhere.</span></h2>
+            <p class="section-lead" data-i18n="qs.lead">Prebuilt single-file binaries for macOS, Linux, and Windows, plus a sandboxed stdio MCP server.</p>
           </div>
 
           <div class="split-grid">
             <div class="split-panel">
-              <h3 class="split-panel__head hud-label" data-i18n="qs.pkgHead">CLI BINARY &amp; MCP SERVER</h3>
-              <div class="install-box">
-                <span id="install-cmd-label" class="sr-only" data-i18n="qs.installRegion">npm global install command</span>
-                <code id="install-cmd" class="install-cmd scroll-region" tabindex="0" role="region" aria-labelledby="install-cmd-label">npm install -g wordx</code>
-                <button type="button" id="copy-install-btn" class="invert-block hud-label" aria-label="Copy npm install command" data-i18n-aria-label="a11y.copyInstall" data-i18n="btn.copy">COPY</button>
-              </div>
-              <div class="install-alt">
-                <div class="install-alt__bar">
-                  <span id="install-alt-label" class="hud-label" data-i18n="qs.altLabel">HOMEBREW · CARGO · SANDBOXED MCP</span>
-                  <button type="button" id="copy-alt-btn" class="copy-btn hud-label" aria-label="Copy Homebrew, Cargo, and MCP commands" data-i18n-aria-label="a11y.copyAlt" data-i18n="btn.copy">COPY</button>
+              <div class="split-panel__top">
+                <h3 class="split-panel__head hud-label" data-i18n="qs.pkgHead">INSTALL CLI</h3>
+                <div class="install-tabs" role="tablist" aria-label="Package manager" data-i18n-aria-label="a11y.installTabs">
+                  <button type="button" id="install-tab-npm" class="install-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="install-panel" tabindex="0" data-install="npm" data-i18n="qs.tabNpm">NPM</button>
+                  <button type="button" id="install-tab-homebrew" class="install-tab hud-label" role="tab" aria-selected="false" aria-controls="install-panel" tabindex="-1" data-install="homebrew" data-i18n="qs.tabHomebrew">HOMEBREW</button>
+                  <button type="button" id="install-tab-cargo" class="install-tab hud-label" role="tab" aria-selected="false" aria-controls="install-panel" tabindex="-1" data-install="cargo" data-i18n="qs.tabCargo">CARGO</button>
                 </div>
-                <pre class="install-alt__pre scroll-region" tabindex="0" role="region" aria-labelledby="install-alt-label"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
-cargo install --git https://github.com/QianyeSu/WordX \
-  wordx-cli
-wordx mcp --allow-read-dir ./refs \
-  --allow-write-dir ./manuscripts \
-  --author "Reviewer" --toolset core,cite --untrusted-fence</code></pre>
+                <div id="install-panel" class="install-box" role="tabpanel" aria-labelledby="install-tab-npm">
+                  <span id="install-cmd-label" class="sr-only" data-i18n="qs.installRegion">CLI install command</span>
+                  <code id="install-cmd" class="install-cmd scroll-region" tabindex="0" role="region" aria-labelledby="install-cmd-label">npm install -g wordx</code>
+                  <button type="button" id="copy-install-btn" class="invert-block invert-block--compact hud-label" aria-label="Copy npm install command" data-i18n="btn.copy">COPY</button>
+                </div>
+              </div>
+
+              <div class="verify-box">
+                <div class="verify-box__main">
+                  <span id="verify-cmd-label" class="verify-box__label hud-label" data-i18n="qs.verifyLabel">VERIFY INSTALL</span>
+                  <code id="verify-cmd" class="verify-cmd scroll-region" tabindex="0" role="region" aria-labelledby="verify-cmd-label">wordx doctor</code>
+                </div>
+                <button type="button" id="copy-verify-btn" class="invert-block invert-block--compact hud-label" aria-label="Copy verify install command" data-i18n-aria-label="a11y.copyVerify" data-i18n="btn.copy">COPY</button>
               </div>
             </div>
 
             <div class="split-panel">
-              <h3 class="split-panel__head hud-label" data-i18n="qs.resHead">STATIC HOSTING &amp; RESOURCES</h3>
-              <div class="spec-list">
-                <div class="spec-row">
-                  <span class="spec-row__key">Read the Docs</span>
-                  <span class="spec-row__val" data-i18n="qs.rtd">Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">Cloudflare Pages</span>
-                  <span class="spec-row__val" data-i18n="qs.cf">Framework preset <code>None</code>, output directory <code>docs</code>.</span>
-                </div>
-                <div class="spec-row">
-                  <span class="spec-row__key">Vercel</span>
-                  <span class="spec-row__val" data-i18n="qs.vc">Set Root Directory to <code>docs</code> with zero build command.</span>
+              <div class="split-panel__top">
+                <h3 class="split-panel__head hud-label" data-i18n="qs.mcpHead">SANDBOXED MCP SERVER</h3>
+                <div class="install-alt">
+                  <div class="install-alt__bar">
+                    <span id="mcp-cmd-label" class="hud-label" data-i18n="qs.mcpLabel">STDIO SERVER · SCOPED ROOTS</span>
+                    <button type="button" id="copy-mcp-btn" class="copy-btn hud-label" aria-label="Copy sandboxed MCP server command" data-i18n-aria-label="a11y.copyMcp" data-i18n="btn.copy">COPY</button>
+                  </div>
+                  <pre class="install-alt__pre scroll-region" tabindex="0" role="region" aria-labelledby="mcp-cmd-label"><code id="mcp-cmd">wordx mcp --allow-read-dir ./refs \
+  --allow-write-dir ./manuscripts \
+  --author "Reviewer" --toolset core,cite --untrusted-fence</code></pre>
                 </div>
               </div>
 
