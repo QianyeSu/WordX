@@ -664,6 +664,9 @@ enum Commands {
         /// Convert a Markdown file (with headings, lists, tables, `$...$`/`$$...$$` math) into `.docx` (can be combined with `--from-dotx`)
         #[arg(long)]
         from_md: Option<PathBuf>,
+        /// Base directory for resolving relative local Markdown image paths (defaults to `--from-md` parent directory)
+        #[arg(long)]
+        resource_dir: Option<PathBuf>,
         /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering; replaces template body cleanly when combined with `--from-md`)
         #[arg(long)]
         clear_body: bool,
@@ -1524,6 +1527,9 @@ enum EditCmd {
         /// Path to Markdown file to convert and append
         #[arg(long)]
         md_file: Option<PathBuf>,
+        /// Base directory for resolving relative local Markdown image paths (defaults to `--md-file` parent directory or current directory)
+        #[arg(long)]
+        resource_dir: Option<PathBuf>,
         /// Insert converted blocks after this paragraph selector or anchor (appends to body end if omitted)
         #[arg(long)]
         after: Option<String>,
@@ -5576,6 +5582,7 @@ fn run_main() -> u8 {
             preset,
             from_dotx,
             from_md,
+            resource_dir,
             clear_body,
             title,
             author,
@@ -5587,6 +5594,7 @@ fn run_main() -> u8 {
             &preset,
             from_dotx.as_deref(),
             from_md.as_deref(),
+            resource_dir.as_deref(),
             clear_body,
             &paper,
             title.as_deref(),
@@ -5791,6 +5799,7 @@ fn run_main() -> u8 {
                 file,
                 md,
                 md_file,
+                resource_dir,
                 after,
                 output,
                 track,
@@ -5804,6 +5813,7 @@ fn run_main() -> u8 {
                 output.as_deref(),
                 md.as_deref(),
                 md_file.as_deref(),
+                resource_dir.as_deref(),
                 after.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
