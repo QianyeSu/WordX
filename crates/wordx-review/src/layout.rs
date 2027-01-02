@@ -4,7 +4,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::settings::{
-    parse_even_and_odd_headers, parse_mirror_margins, set_even_and_odd_headers,
+    WML_NS_URI, expand_self_closing_settings_root, parse_even_and_odd_headers,
+    parse_mirror_margins, scan_settings_top_level, set_even_and_odd_headers,
 };
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, escape_xml_attr, escape_xml_text,
@@ -2154,70 +2155,6 @@ fn upsert_sect_raw_child(children: &mut Vec<XmlChildElem>, name: &str, raw_xml: 
     }
 }
 
-const POST_FOOTNOTE_PR_SETTINGS: &[&str] = &[
-    "endnotePr",
-    "compat",
-    "docVars",
-    "rsids",
-    "mathPr",
-    "uiCompat97To2003",
-    "attachedSchema",
-    "themeFontLang",
-    "clrSchemeMapping",
-    "doNotIncludeSubdocsInStats",
-    "doNotAutoCompressPictures",
-    "forceUpgrade",
-    "captions",
-    "readModeInkLockDown",
-    "smartTagType",
-    "schemaLibrary",
-    "shapeDefaults",
-    "doNotEmbedSmartTags",
-    "compatSetting",
-    "decimalSymbol",
-    "listSeparator",
-    "docId",
-    "chartTrackingRefBased",
-];
-
-const POST_ENDNOTE_PR_SETTINGS: &[&str] = POST_FOOTNOTE_PR_SETTINGS.split_at(1).1;
-
-const WML_NS_URI: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-
-struct SettingsRootNs {
-    root_qname: String,
-    elem_prefix: String,
-    attr_prefix: String,
-}
-
-fn detect_settings_root_ns(e: &quick_xml::events::BytesStart<'_>) -> SettingsRootNs {
-    let root_qname = e.name().as_ref().to_string();
-    let elem_prefix = root_qname
-        .split_once(':')
-        .map(|(p, _)| format!("{p}:"))
-        .unwrap_or_default();
-    let attr_prefix = if !elem_prefix.is_empty() {
-        elem_prefix.clone()
-    } else {
-        let mut bound_wml = None;
-        for attr in e.attributes().flatten() {
-            if let Some(p) = attr.key.as_ref().strip_prefix("xmlns:")
-                && let Ok(v) = wordx_span::decode_attr_value(&attr)
-                && v.trim() == WML_NS_URI
-            {
-                bound_wml = Some(format!("{p}:"));
-                break;
-            }
-        }
-        bound_wml.unwrap_or_default()
-    };
-    SettingsRootNs {
-        root_qname,
-        elem_prefix,
-        attr_prefix,
-    }
-}
-
 fn patch_settings_note_pr(
     settings_xml: Option<&str>,
     kind: NoteKind,
@@ -2238,143 +2175,8 @@ fn patch_settings_note_pr(
         return Ok(created);
     };
 
-    let post_elements = match kind {
-        NoteKind::Footnote => POST_FOOTNOTE_PR_SETTINGS,
-        NoteKind::Endnote => POST_ENDNOTE_PR_SETTINGS,
-    };
-
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut depth = 0usize;
-    let mut in_settings = false;
-    let mut settings_ns: Option<SettingsRootNs> = None;
-    let mut fallback_depth = 0usize;
-    let mut mc_depth = 0usize;
-    let mut outer_ac_start: Option<usize> = None;
-    let mut existing_start: Option<(usize, usize)> = None;
-    let mut existing_span: Option<ByteSpan> = None;
-    let mut insert_at: Option<usize> = None;
-    let mut empty_settings_span: Option<ByteSpan> = None;
-
-    loop {
-        let ev_start = reader.buffer_position() as usize;
-        let ev = reader
-            .read_event()
-            .map_err(|e| ReviewError::Xml(e.to_string()))?;
-        let ev_end = reader.buffer_position() as usize;
-
-        match ev {
-            Event::Eof => break,
-            Event::Start(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    in_settings = true;
-                    settings_ns = Some(detect_settings_root_ns(e));
-                    depth = 0;
-                    continue;
-                }
-                if !in_settings {
-                    continue;
-                }
-                if matches!(qname, "mc:AlternateContent" | "mc:Choice") {
-                    if depth == 0 && mc_depth == 0 && qname == "mc:AlternateContent" {
-                        outer_ac_start = Some(ev_start);
-                    }
-                    mc_depth += 1;
-                    continue;
-                }
-                if depth == 0 {
-                    let lname = e.local_name();
-                    if lname.as_ref() == target_local && existing_start.is_none() {
-                        existing_start = Some((ev_start, depth));
-                    } else if insert_at.is_none()
-                        && post_elements.iter().any(|p| *p == lname.as_ref())
-                    {
-                        insert_at = Some(outer_ac_start.unwrap_or(ev_start));
-                    }
-                }
-                depth += 1;
-            }
-            Event::Empty(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if !in_settings && e.local_name().as_ref() == "settings" {
-                    settings_ns = Some(detect_settings_root_ns(e));
-                    empty_settings_span = Some(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                    break;
-                }
-                if !in_settings || matches!(qname, "mc:AlternateContent" | "mc:Choice") {
-                    continue;
-                }
-                if depth == 0 {
-                    let lname = e.local_name();
-                    if lname.as_ref() == target_local && existing_span.is_none() {
-                        existing_span = Some(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                        break;
-                    } else if insert_at.is_none()
-                        && post_elements.iter().any(|p| *p == lname.as_ref())
-                    {
-                        insert_at = Some(outer_ac_start.unwrap_or(ev_start));
-                    }
-                }
-            }
-            Event::End(ref e) => {
-                let qn = e.name();
-                let qname = qn.as_ref();
-                if qname == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 || !in_settings {
-                    continue;
-                }
-                if matches!(qname, "mc:AlternateContent" | "mc:Choice") {
-                    mc_depth = mc_depth.saturating_sub(1);
-                    if mc_depth == 0 {
-                        outer_ac_start = None;
-                    }
-                    continue;
-                }
-                if depth == 0 && e.local_name().as_ref() == "settings" {
-                    if insert_at.is_none() {
-                        insert_at = Some(ev_start);
-                    }
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-                if let Some((es, ed)) = existing_start
-                    && depth == ed
-                    && e.local_name().as_ref() == target_local
-                {
-                    existing_span = Some(ByteSpan {
-                        start: es,
-                        end: ev_end,
-                    });
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let Some(ns) = settings_ns else {
+    let scan = scan_settings_top_level(xml, target_local)?;
+    let Some(ns) = scan.ns.as_ref() else {
         return Err(ReviewError::Xml(
             "missing <w:settings> root element in word/settings.xml".to_string(),
         ));
@@ -2382,31 +2184,28 @@ fn patch_settings_note_pr(
     let tag_name = format!("{}{target_local}", ns.elem_prefix);
 
     let mut patches = PatchSet::new();
-    if let Some(sp) = existing_span {
+    if let Some((first, duplicates)) = scan.matches.split_first() {
         let rebuilt = build_note_pr_xml(
-            Some(sp.slice(xml)),
+            Some(first.span.slice(xml)),
             &tag_name,
             &ns.elem_prefix,
             &ns.attr_prefix,
             spec,
         )?;
-        patches.replace(sp, rebuilt);
-    } else if let Some(sp) = empty_settings_span {
-        let prefix = sp
-            .slice(xml)
-            .strip_suffix("/>")
-            .map(str::trim_end)
-            .ok_or_else(|| {
-                ReviewError::Xml("malformed self-closing <settings/> root element".to_string())
-            })?;
+        patches.replace(first.span, rebuilt);
+        for dup in duplicates {
+            patches.delete(dup.span);
+        }
+    } else if let Some(sp) = scan.settings_empty_span {
         let rebuilt = build_note_pr_xml(None, &tag_name, &ns.elem_prefix, &ns.attr_prefix, spec)?;
-        patches.replace(sp, format!("{prefix}>{rebuilt}</{}>", ns.root_qname));
-    } else if let Some(offset) = insert_at {
+        let expanded = expand_self_closing_settings_root(xml, sp, ns, &rebuilt)?;
+        patches.replace(sp, expanded);
+    } else if let Some(offset) = scan.insert_offset() {
         let rebuilt = build_note_pr_xml(None, &tag_name, &ns.elem_prefix, &ns.attr_prefix, spec)?;
         patches.insert_at(offset, rebuilt);
     } else {
         return Err(ReviewError::Xml(
-            "missing <w:settings> root element in word/settings.xml".to_string(),
+            "missing </w:settings> closing tag in word/settings.xml".to_string(),
         ));
     }
 
@@ -3894,6 +3693,78 @@ mod tests {
         let s3 = created.updated_settings_xml.as_deref().unwrap();
         assert!(s3.contains(r#"<w:numFmt w:val="chicago"/>"#));
         assert!(s3.contains(r#"<w:numRestart w:val="continuous"/>"#));
+
+        // Unclosed <w:footnotePr> or <w:endnotePr> at EOF returns an error.
+        let unclosed_fn = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnotePr><w:numFmt w:val="decimal"/>"#;
+        assert!(
+            set_note_props(
+                doc,
+                Some(unclosed_fn),
+                &NotePropsSpec {
+                    kind: NoteKind::Footnote,
+                    section_idx: None,
+                    restart: Some(NoteRestart::EachPage),
+                    num_fmt: None,
+                    num_start: None,
+                },
+            )
+            .is_err()
+        );
+
+        let unclosed_en = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnotePr><w:numFmt w:val="lowerRoman"/>"#;
+        assert!(
+            set_note_props(
+                doc,
+                Some(unclosed_en),
+                &NotePropsSpec {
+                    kind: NoteKind::Endnote,
+                    section_idx: None,
+                    restart: Some(NoteRestart::EachSect),
+                    num_fmt: None,
+                    num_start: None,
+                },
+            )
+            .is_err()
+        );
+
+        // Duplicate top-level note property elements are reconciled into one updated element.
+        let dup_fn = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnotePr><w:pos w:val="beneathText"/></w:footnotePr><w:footnotePr><w:numFmt w:val="upperRoman"/></w:footnotePr><w:compat/></w:settings>"#;
+        let dup_res = set_note_props(
+            doc,
+            Some(dup_fn),
+            &NotePropsSpec {
+                kind: NoteKind::Footnote,
+                section_idx: None,
+                restart: Some(NoteRestart::EachPage),
+                num_fmt: Some(NoteNumberFormat::LowerRoman),
+                num_start: None,
+            },
+        )
+        .unwrap();
+        let s4 = dup_res.updated_settings_xml.as_deref().unwrap();
+        assert_eq!(s4.matches("<w:footnotePr>").count(), 1);
+        assert!(s4.contains(r#"<w:footnotePr><w:pos w:val="beneathText"/><w:numFmt w:val="lowerRoman"/><w:numRestart w:val="eachPage"/></w:footnotePr><w:compat/>"#));
+
+        // Self-closing default-namespace <settings/> expands cleanly without injecting unbound w:.
+        let self_closing_def =
+            r#"<settings xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let def_res = set_note_props(
+            doc,
+            Some(self_closing_def),
+            &NotePropsSpec {
+                kind: NoteKind::Endnote,
+                section_idx: None,
+                restart: Some(NoteRestart::Continuous),
+                num_fmt: None,
+                num_start: Some(2),
+            },
+        )
+        .unwrap();
+        let s5 = def_res.updated_settings_xml.as_deref().unwrap();
+        assert_eq!(
+            s5,
+            r#"<settings xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><endnotePr><numStart val="2"/><numRestart val="continuous"/></endnotePr></settings>"#
+        );
     }
 
     #[test]
