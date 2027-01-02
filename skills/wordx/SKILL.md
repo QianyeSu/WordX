@@ -17,10 +17,10 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 ## Standard Workflow
 
 ### 1. Reconnaissance
-- Inspect structure and record `sha256`: `wordx inspect paper.docx --json` (`wordx_inspect`) and `wordx outline paper.docx` (`wordx_outline`).
+- Inspect structure and `sha256`: `wordx inspect paper.docx --json` (`wordx_inspect`, `action: "inspect" | "list_documents"`) and `wordx outline paper.docx` (`wordx_outline`).
 - Read targeted slices: `wordx read paper.docx --para p10,p14` or `--range p0..p40` or `--section "Methods"` (`wordx_read`; use `part: "all"` for headers, footers, notes, and comments).
 - Search and count: `wordx search paper.docx "term"` (`wordx_search`) and `wordx stats paper.docx --json` (`wordx_stats`).
-- Configure MCP sandbox flags: `--allow-dir`, `--allow-read-dir`, `--allow-write-dir`, `--read-only`, `--no-overwrite`, `--author`, `--toolset`, and `--untrusted-fence`.
+- Configure MCP via `wordx setup` or sandbox flags: `--allow-dir`, `--allow-read-dir`, `--allow-write-dir`, `--read-only`, `--no-overwrite`, `--author`, `--toolset`, `--untrusted-fence`.
 
 ### 2. Routine Edits, Formatting & Batching
 - Target paragraphs stably by index (`p18`), `w14:paraId` (`id:1A2B3C4D`), bookmark (`bm:SecMethods`), `--anchor`, comma lists, or inclusive ranges (`p1..p3`).
@@ -44,7 +44,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 
 ### `core` (22 tools)
 - `wordx_new`: Create a clean `.docx` from blank/preset, `.dotx` template, Markdown (`from_md` / `md`), or `.dotx` + Markdown (`clear_body`).
-- `wordx_inspect`: Inspect document metadata, paragraph count, `sha256`, `mc:Ignorable`, citations, math, and revisions.
+- `wordx_inspect`: Inspect document metadata, `sha256`, `mc:Ignorable`, citations, math, revisions (`inspect`), or list sandboxed `.docx` files (`list_documents`).
 - `wordx_outline`: Extract heading hierarchy and section structure.
 - `wordx_stats`: Compute word, character, and paragraph counts with section/reference/caption filters.
 - `wordx_read`: Read paragraphs by `para`, `range`, `section`, or `part` (`all`, headers, footers, notes, comments) in `final`, `original`, or `markup` view.

@@ -5325,7 +5325,7 @@ fn glob_base_dir(pattern: &str) -> PathBuf {
     }
 }
 
-fn is_non_lock_docx(path: &Path) -> bool {
+pub(crate) fn is_non_lock_docx(path: &Path) -> bool {
     let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
