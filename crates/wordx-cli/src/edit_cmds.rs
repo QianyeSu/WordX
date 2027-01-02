@@ -496,6 +496,16 @@ pub(crate) fn markdown_image_base_dir(
     PathBuf::from(".")
 }
 
+fn generic_sandbox_image_error(err: &str) -> &'static str {
+    if err.starts_with("access denied:") {
+        "access denied: outside allowed MCP sandbox directory (read)"
+    } else if err.starts_with("cannot access") {
+        "file not found or inaccessible"
+    } else {
+        "invalid image path"
+    }
+}
+
 pub(crate) fn resolve_local_markdown_image(
     url: &str,
     base_dir: &Path,
@@ -508,9 +518,14 @@ pub(crate) fn resolve_local_markdown_image(
             reason: "skipped image with empty URL".to_string(),
         });
     }
+    let display_ref = if sandbox.is_some() {
+        wordx_cite::redact_home_path(trimmed)
+    } else {
+        trimmed.to_string()
+    };
     if has_unsupported_image_uri_scheme(trimmed) {
         return Ok(MarkdownImageResolution::Skipped {
-            reason: format!("skipped image '{trimmed}': unsupported URI scheme"),
+            reason: format!("skipped image '{display_ref}': unsupported URI scheme"),
         });
     }
 
@@ -525,13 +540,19 @@ pub(crate) fn resolve_local_markdown_image(
                         Ok(canon) => canon,
                         Err(_) => {
                             return Ok(MarkdownImageResolution::Skipped {
-                                reason: format!("image '{trimmed}': {first_err}"),
+                                reason: format!(
+                                    "image '{display_ref}': {}",
+                                    generic_sandbox_image_error(&first_err)
+                                ),
                             });
                         }
                     }
                 } else {
                     return Ok(MarkdownImageResolution::Skipped {
-                        reason: format!("image '{trimmed}': {first_err}"),
+                        reason: format!(
+                            "image '{display_ref}': {}",
+                            generic_sandbox_image_error(&first_err)
+                        ),
                     });
                 }
             }
@@ -552,26 +573,32 @@ pub(crate) fn resolve_local_markdown_image(
     let meta = match fs::metadata(&resolved_path) {
         Ok(m) => m,
         Err(e) => {
-            return Ok(MarkdownImageResolution::Skipped {
-                reason: format!(
+            let reason = if sandbox.is_some() {
+                format!("image '{display_ref}': cannot access image: {e}")
+            } else {
+                format!(
                     "image '{trimmed}': cannot access '{}': {e}",
                     resolved_path.display()
-                ),
-            });
+                )
+            };
+            return Ok(MarkdownImageResolution::Skipped { reason });
         }
     };
     if !meta.is_file() {
-        return Ok(MarkdownImageResolution::Skipped {
-            reason: format!(
+        let reason = if sandbox.is_some() {
+            format!("image '{display_ref}': path is not a regular file")
+        } else {
+            format!(
                 "image '{trimmed}': '{}' is not a regular file",
                 resolved_path.display()
-            ),
-        });
+            )
+        };
+        return Ok(MarkdownImageResolution::Skipped { reason });
     }
     if meta.len() > max_image_bytes as u64 {
         return Ok(MarkdownImageResolution::Skipped {
             reason: format!(
-                "image '{trimmed}': size {} bytes exceeds per-image cap of {max_image_bytes} bytes",
+                "image '{display_ref}': size {} bytes exceeds per-image cap of {max_image_bytes} bytes",
                 meta.len()
             ),
         });
@@ -580,12 +607,15 @@ pub(crate) fn resolve_local_markdown_image(
     let file = match fs::File::open(&resolved_path) {
         Ok(f) => f,
         Err(e) => {
-            return Ok(MarkdownImageResolution::Skipped {
-                reason: format!(
+            let reason = if sandbox.is_some() {
+                format!("image '{display_ref}': cannot open image: {e}")
+            } else {
+                format!(
                     "image '{trimmed}': cannot open '{}': {e}",
                     resolved_path.display()
-                ),
-            });
+                )
+            };
+            return Ok(MarkdownImageResolution::Skipped { reason });
         }
     };
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_image_bytes));
@@ -593,17 +623,20 @@ pub(crate) fn resolve_local_markdown_image(
         .take((max_image_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
     {
-        return Ok(MarkdownImageResolution::Skipped {
-            reason: format!(
+        let reason = if sandbox.is_some() {
+            format!("image '{display_ref}': failed reading image: {e}")
+        } else {
+            format!(
                 "image '{trimmed}': failed reading '{}': {e}",
                 resolved_path.display()
-            ),
-        });
+            )
+        };
+        return Ok(MarkdownImageResolution::Skipped { reason });
     }
     if bytes.len() > max_image_bytes {
         return Ok(MarkdownImageResolution::Skipped {
             reason: format!(
-                "image '{trimmed}': size exceeds per-image cap of {max_image_bytes} bytes"
+                "image '{display_ref}': size exceeds per-image cap of {max_image_bytes} bytes"
             ),
         });
     }

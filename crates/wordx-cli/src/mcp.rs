@@ -24925,4 +24925,91 @@ mod tests {
         let pkg3 = DocxPackage::open(&doc_path).unwrap();
         assert!(!pkg3.has_part("word/media/image3.png"));
     }
+
+    #[test]
+    fn mcp_markdown_image_warnings_redact_canonical_host_paths() {
+        let _allowed_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_allowed");
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_md_warn_outside");
+        let allowed_dir = _allowed_guard.path();
+        let outside_dir = _outside_guard.path();
+        let assets_dir = allowed_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+
+        let outside_secret = outside_dir.join("secret.png");
+        fs::write(&outside_secret, b"not_even_read").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = assets_dir.join("escape_link.png");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).unwrap();
+        }
+
+        let sandbox = McpSandbox::new(&[allowed_dir.to_path_buf()], false).unwrap();
+        let canon_allowed = fs::canonicalize(allowed_dir).unwrap();
+        let canon_outside = fs::canonicalize(outside_dir).unwrap();
+        let allowed_str = allowed_dir.to_string_lossy().to_string();
+        let canon_allowed_str = canon_allowed.to_string_lossy().to_string();
+        let outside_str = outside_dir.to_string_lossy().to_string();
+        let canon_outside_str = canon_outside.to_string_lossy().to_string();
+
+        let outside_rel = format!(
+            "../{}/secret.png",
+            outside_dir.file_name().unwrap().to_string_lossy()
+        );
+        let mut cases: Vec<(&str, &str)> = vec![
+            (&outside_rel, "access denied"),
+            ("missing.png", "file not found or inaccessible"),
+            ("assets", "not a regular file"),
+        ];
+        #[cfg(unix)]
+        cases.push(("assets/escape_link.png", "access denied"));
+
+        for (url, expected_reason) in cases {
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for '{url}'");
+            };
+            assert!(
+                reason.contains(expected_reason),
+                "expected '{expected_reason}' in warning for '{url}', got: {reason}"
+            );
+            assert!(
+                !reason.contains(&allowed_str) && !reason.contains(&canon_allowed_str),
+                "sandboxed warning leaked allowed host path for '{url}': {reason}"
+            );
+            assert!(
+                !reason.contains(&outside_str) && !reason.contains(&canon_outside_str),
+                "sandboxed warning leaked outside host path for '{url}': {reason}"
+            );
+        }
+
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+            && !allowed_str.starts_with(&home)
+        {
+            let home_url = format!("{}/private_img.png", home.trim_end_matches('/'));
+            let res = crate::edit_cmds::resolve_local_markdown_image(
+                &home_url,
+                allowed_dir,
+                wordx_review::DEFAULT_MAX_MD_IMAGE_BYTES,
+                Some(&sandbox),
+            )
+            .unwrap();
+            let wordx_review::MarkdownImageResolution::Skipped { reason } = res else {
+                panic!("expected Skipped for home path");
+            };
+            assert!(
+                reason.contains("~/private_img.png") && !reason.contains(&home),
+                "expected redacted home path in warning, got: {reason}"
+            );
+        }
+    }
 }

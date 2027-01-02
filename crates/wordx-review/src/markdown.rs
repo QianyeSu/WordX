@@ -3468,7 +3468,8 @@ fn compile_md_inline_to_ooxml(
                     }
                 }
 
-                if let Some(ref mut img_ctx) = images
+                if !is_http_url(url_trimmed)
+                    && let Some(ref mut img_ctx) = images
                     && let Some(drawing_xml) = img_ctx.embed_image_drawing(
                         alt_trimmed,
                         url_trimmed,
@@ -6217,5 +6218,40 @@ mod tests {
             matches!(err_no_rels, ReviewError::Edit(_)),
             "expected ReviewError::Edit, got {err_no_rels:?}"
         );
+    }
+
+    #[test]
+    fn external_http_images_are_not_counted_as_skipped_when_rels_missing() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        // Package intentionally omits `word/_rels/document.xml.rels` so `links` is `None`.
+        let mut pkg = MemPkg::new().with_str("word/document.xml", doc).with_str(
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>"#,
+        );
+        let md = "See ![Remote](https://example.com/chart.png) and ![Plain](http://example.com/pic.jpg).\n";
+        let report = append_markdown_to_pkg_ext_with_image_resolver(
+            &mut pkg,
+            md,
+            &AppendMarkdownExtOptions::default(),
+            MarkdownImageLimits::default(),
+            |url| panic!("local image resolver must not be invoked for HTTP URL: {url}"),
+        )
+        .unwrap();
+        assert_eq!(report.images_embedded, 0);
+        assert_eq!(report.images_skipped, 0);
+        assert!(
+            report.image_warnings.is_empty(),
+            "{:?}",
+            report.image_warnings
+        );
+
+        let updated = pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        assert!(updated.contains("[Image: Remote (https://example.com/chart.png)]"));
+        assert!(updated.contains("[Image: Plain (http://example.com/pic.jpg)]"));
     }
 }
