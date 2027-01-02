@@ -88,11 +88,11 @@ use crate::edit_cmds::{
     apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, apply_cross_docs_renumber,
-    apply_figure_audit_with_opts, apply_figure_fix_overflow, apply_figure_insert_extended,
-    apply_figure_link, apply_figure_props, apply_figure_renumber, apply_figure_reorder,
-    apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts,
-    parse_renumber_rule, rule_to_old_new_pairs,
+    FigureActionReport, FigureInsertCliOptions, FigurePropsCliReport, XrefReorderOptions,
+    apply_cross_docs_renumber, apply_figure_audit_with_opts, apply_figure_fix_overflow,
+    apply_figure_insert_extended, apply_figure_link, apply_figure_props, apply_figure_renumber,
+    apply_figure_reorder, apply_figure_replace, apply_figure_sync, apply_xref_sync_with_opts,
+    build_xref_opts, parse_renumber_rule, rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
@@ -4995,14 +4995,16 @@ fn dispatch_tool_with_opts(
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_table_reorder(
                         &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
                     let save_rep = mcp_commit_package(
                         &mut pkg,
@@ -5615,14 +5617,16 @@ fn dispatch_tool_with_opts(
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_reorder(
                         &mut pkg,
-                        scope,
-                        opt_str(args, "order"),
-                        opt_str(args, "delete"),
-                        numbering,
-                        chapter,
-                        custom_label,
-                        track,
-                        author,
+                        &XrefReorderOptions {
+                            scope,
+                            order_spec: opt_str(args, "order"),
+                            delete_spec: opt_str(args, "delete"),
+                            numbering,
+                            chapter,
+                            custom_label,
+                            track,
+                            author,
+                        },
                     )?;
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let sr = mcp_commit_package(
