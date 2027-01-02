@@ -1207,7 +1207,13 @@ pub fn format_text_into_patches(
                                 });
                             }
                         }
-                        "w:rPr" if run_depth == 1 => {
+                        "w:rPr"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut() {
                                 if r.rpr_change_depth == 0
                                     && r.rpr_depth == 0
@@ -1218,14 +1224,26 @@ pub fn format_text_into_patches(
                                 r.rpr_depth += 1;
                             }
                         }
-                        "w:rPrChange" if run_depth == 1 => {
+                        "w:rPrChange"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth > 0
                             {
                                 r.rpr_change_depth += 1;
                             }
                         }
-                        "w:t" if run_depth == 1 => {
+                        "w:t"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1233,7 +1251,13 @@ pub fn format_text_into_patches(
                                 r.has_wt = true;
                             }
                         }
-                        "w:fldChar" if run_depth == 1 => {
+                        "w:fldChar"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1251,7 +1275,13 @@ pub fn format_text_into_patches(
                                 }
                             }
                         }
-                        "w:instrText" | "w:drawing" | "w:ruby" if run_depth == 1 => {
+                        "w:instrText" | "w:drawing" | "w:pict" | "w:object" | "w:ruby"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth == 0
                                 && r.rpr_change_depth == 0
@@ -1309,7 +1339,7 @@ pub fn format_text_into_patches(
                                     }
                                 }
                             }
-                            "w:drawing" => {
+                            "w:drawing" | "w:pict" | "w:object" | "w:ruby" | "w:instrText" => {
                                 if let Some(r) = cur_run.as_mut()
                                     && r.rpr_depth == 0
                                     && r.rpr_change_depth == 0
@@ -1339,12 +1369,24 @@ pub fn format_text_into_patches(
                         "w:del" if p_depth == 1 && ppr_depth == 0 => {
                             del_depth = del_depth.saturating_sub(1);
                         }
-                        "w:rPrChange" if run_depth == 1 => {
+                        "w:rPrChange"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut() {
                                 r.rpr_change_depth = r.rpr_change_depth.saturating_sub(1);
                             }
                         }
-                        "w:rPr" if run_depth == 1 => {
+                        "w:rPr"
+                            if p_depth == 1
+                                && ppr_depth == 0
+                                && math_depth == 0
+                                && del_depth == 0
+                                && run_depth == 1 =>
+                        {
                             if let Some(r) = cur_run.as_mut()
                                 && r.rpr_depth > 0
                             {
@@ -1582,6 +1624,39 @@ fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
     }
 }
 
+fn find_direct_ppr_start(para_xml: &str) -> Result<Option<usize>, ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => return Ok(None),
+            Event::Start(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    return Ok(Some(ev_start));
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
+                    return Ok(Some(ev_start));
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Appends paragraph-level formatting (`<w:pPr>`) patches for `target_indices`
 /// into `patches` without immediately applying `patches` to `doc_xml`.
 ///
@@ -1619,13 +1694,12 @@ pub fn format_para_with_clear_tabs_into_patches(
     for &p_idx in target_indices {
         let p = &index.paragraphs[p_idx];
         let para_xml = p.span.slice(doc_xml);
-        let open_end = para_xml
-            .find('>')
+        let open_end = crate::comments::find_open_tag_end(para_xml)
             .map(|i| p.span.start + i + 1)
             .ok_or_else(|| ReviewError::Edit(format!("malformed <w:p> at p{p_idx}")))?;
 
         let (ppr_span, existing_ppr) = if let Some(ppr_end) = p.p_pr_end {
-            if let Some(rel_start) = para_xml.find("<w:pPr") {
+            if let Some(rel_start) = find_direct_ppr_start(para_xml)? {
                 let sp = ByteSpan {
                     start: p.span.start + rel_start,
                     end: ppr_end,
@@ -4800,5 +4874,91 @@ mod tests {
         assert!(pos("<w:rtlGutter/>") < doc_grid_pos, "{updated}");
         assert!(doc_grid_pos < pos("<w:printerSettings "), "{updated}");
         assert!(doc_grid_pos < pos("<w:customUnknown/>"), "{updated}");
+    }
+
+    #[test]
+    fn format_text_isolates_vml_pict_and_drawing_textbox_runs_and_fields() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:v="urn:schemas-microsoft-com:vml" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">"#,
+            r#"<w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:pict><v:rect><v:textbox><w:txbxContent><w:p>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>Legacy box</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin">ignored</w:fldChar></w:r>"#,
+            r#"</w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r>"#,
+            r#"<w:r><w:t>Outer after VML</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:drawing><wp:inline><wps:txbx><w:txbxContent><w:p>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>Drawing box</w:t></w:r>"#,
+            r#"</w:p></w:txbxContent></wps:txbx></wp:inline></w:drawing></w:r>"#,
+            r#"<w:r><w:pict/></w:r><w:r><w:object/></w:r><w:r><w:ruby/></w:r>"#,
+            r#"<w:r><w:t>Outer after Drawing</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let spec = TextFormatSpec {
+            font: Some("Arial".to_string()),
+            ..Default::default()
+        };
+
+        let (all_updated, all_rep) = format_text(
+            doc,
+            &idx,
+            &ParaScope::All {
+                include_tables: false,
+            },
+            &spec,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_part_xml(&all_updated).unwrap();
+        assert_eq!(all_rep.items_updated, 4);
+        assert!(all_updated.contains("Outer after VML"));
+        assert!(all_updated.contains("Outer after Drawing"));
+
+        let (single_updated, single_rep) =
+            format_text(doc, &idx, &ParaScope::Single(ParaSelector::Index(0)), &spec).unwrap();
+        wordx_span::verify_well_formed_part_xml(&single_updated).unwrap();
+        assert_eq!(single_rep.items_updated, 1);
+        assert!(
+            single_updated.contains(r#"<w:rPr><w:b/></w:rPr>"#),
+            "outer paragraph scope must not mutate inner VML textbox run: {single_updated}"
+        );
+    }
+
+    #[test]
+    fn format_para_preserves_preceding_comment_mentioning_ppr() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><!-- <w:pPr> old --><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>First</w:t></w:r></w:p>"#,
+            r#"<w:p><!-- <w:pPr/> hint --><w:r><w:t>Second</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let spec = ParaFormatSpec {
+            space_after_pt: Some(6.0),
+            ..Default::default()
+        };
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::All {
+                include_tables: false,
+            },
+            &spec,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_part_xml(&updated).unwrap();
+        assert_eq!(rep.items_updated, 2);
+        assert!(updated.contains("<!-- <w:pPr> old -->"));
+        assert!(updated.contains("<!-- <w:pPr/> hint -->"));
+        assert_eq!(updated.matches(r#"w:after="120""#).count(), 2);
     }
 }
