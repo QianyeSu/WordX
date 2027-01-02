@@ -248,17 +248,27 @@ pub struct CommitOptions {
     pub diff: bool,
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        let raw = path.to_string_lossy();
-        if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{}", &raw[8..]));
-        }
-        if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
+        strip_windows_verbatim_prefix_path(path)
     }
+    #[cfg(not(windows))]
     path.to_path_buf()
 }
 
@@ -12768,5 +12778,39 @@ mod lint_scan_tests {
             .is_err()
         );
         assert!(!out_blocked.exists());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_utf8_cjk_and_unc_paths() {
+        let cjk_drive = Path::new(r"C:\论文.docx");
+        assert!(!r"C:\论文.docx".is_char_boundary(8));
+        assert_eq!(
+            strip_windows_verbatim_prefix_path(cjk_drive),
+            PathBuf::from(r"C:\论文.docx")
+        );
+
+        let verbatim_cjk = Path::new(r"\\?\C:\论文.docx");
+        assert_eq!(
+            strip_windows_verbatim_prefix_path(verbatim_cjk),
+            PathBuf::from(r"C:\论文.docx")
+        );
+
+        let unc_cjk = Path::new(r"\\?\UNC\server\share\论文.docx");
+        assert_eq!(
+            strip_windows_verbatim_prefix_path(unc_cjk),
+            PathBuf::from(r"\\server\share\论文.docx")
+        );
+
+        let unc_lower = Path::new(r"\\?\unc\server\share\论文.docx");
+        assert_eq!(
+            strip_windows_verbatim_prefix_path(unc_lower),
+            PathBuf::from(r"\\server\share\论文.docx")
+        );
+
+        let short_cjk = Path::new("论文.docx");
+        assert_eq!(
+            strip_windows_verbatim_prefix_path(short_cjk),
+            PathBuf::from("论文.docx")
+        );
     }
 }
