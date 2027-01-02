@@ -1,44 +1,7 @@
 use std::process::Command;
 
-use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx};
-
 mod common;
-use common::TempDirGuard;
-
-fn write_fixture_doc(path: &std::path::Path, body_xml: &str) {
-    create_new_docx(path, &NewDocOptions::default()).unwrap();
-    let mut pkg = DocxPackage::open(path).unwrap();
-    let doc_xml = format!(
-        concat!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-            "{}",
-            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
-        ),
-        body_xml
-    );
-    pkg.set_part_string("word/document.xml", &doc_xml);
-    pkg.save_atomic(
-        path,
-        SaveOptions {
-            session_backup: false,
-            strip_quarantine: false,
-            expected_sha256: None,
-        },
-    )
-    .unwrap();
-}
-
-fn read_doc_xml(path: &std::path::Path) -> String {
-    let pkg = DocxPackage::open(path).unwrap();
-    pkg.read_part_string("word/document.xml").unwrap()
-}
-
-fn parse_stderr_json_error(stderr: &[u8]) -> serde_json::Value {
-    let text = String::from_utf8_lossy(stderr);
-    serde_json::from_str(text.trim())
-        .unwrap_or_else(|e| panic!("expected valid JSON error on stderr, got {text:?}: {e}"))
-}
+use common::{TempDirGuard, parse_stderr_json_error, read_doc_xml, write_fixture_doc};
 
 #[test]
 fn global_json_read_format_parity_and_conflict_rejection() {
@@ -245,8 +208,8 @@ fn table_and_comments_mutators_emit_write_json_with_sha256_hashes() {
 }
 
 #[test]
-fn table_edits_parse_markdown_by_default_respect_plain_and_accept_hidden_markup() {
-    let dir = TempDirGuard::create_unique("table_markup_defaults");
+fn table_edits_keep_literal_text_by_default_and_parse_markdown_with_markup() {
+    let dir = TempDirGuard::create_unique("table_markup_opt_in");
     let base_table = concat!(
         r#"<w:tbl>"#,
         r#"<w:tr><w:tc><w:p><w:r><w:t>H1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>H2</w:t></w:r></w:p></w:tc></w:tr>"#,
@@ -255,12 +218,59 @@ fn table_edits_parse_markdown_by_default_respect_plain_and_accept_hidden_markup(
     );
     let bin = env!("CARGO_BIN_EXE_wordx");
 
-    // Default (no --markup): parses **bold** into <w:b/> across set-cell, append-row, insert-row
+    // Default (without --markup): preserves literal text such as $5.00, a_b*c, and **bold**
     let doc_default = dir.join("default.docx");
     write_fixture_doc(&doc_default, base_table);
 
-    let r1 = Command::new(bin)
-        .args([
+    for args in [
+        vec![
+            "table",
+            "set-cell",
+            "--no-backup",
+            "--row",
+            "1",
+            "--col",
+            "0",
+            "--text",
+            "$5.00 and **LitCell**",
+        ],
+        vec![
+            "table",
+            "append-row",
+            "--no-backup",
+            "--cells",
+            "a_b*c|**LitAppend**",
+        ],
+        vec![
+            "table",
+            "insert-row",
+            "--no-backup",
+            "--before-row",
+            "1",
+            "--cells",
+            "$5.00|**LitInsert**",
+        ],
+    ] {
+        let out = Command::new(bin)
+            .args(args)
+            .arg(&doc_default)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+    }
+    let xml_default = read_doc_xml(&doc_default);
+    assert!(!xml_default.contains("<w:b/>"));
+    assert!(!xml_default.contains("<m:oMath"));
+    assert!(xml_default.contains("$5.00 and **LitCell**"));
+    assert!(xml_default.contains("a_b*c"));
+    assert!(xml_default.contains("**LitAppend**"));
+    assert!(xml_default.contains("**LitInsert**"));
+
+    // Opt-in with --markup: parses **bold** into <w:b/> across set-cell, append-row, insert-row
+    let doc_markup = dir.join("markup.docx");
+    write_fixture_doc(&doc_markup, base_table);
+    for args in [
+        vec![
             "table",
             "set-cell",
             "--no-backup",
@@ -270,112 +280,6 @@ fn table_edits_parse_markdown_by_default_respect_plain_and_accept_hidden_markup(
             "0",
             "--text",
             "**BoldCell**",
-        ])
-        .arg(&doc_default)
-        .output()
-        .unwrap();
-    assert_eq!(r1.status.code(), Some(0));
-
-    let r2 = Command::new(bin)
-        .args([
-            "table",
-            "append-row",
-            "--no-backup",
-            "--cells",
-            "**BoldAppend**|plain",
-        ])
-        .arg(&doc_default)
-        .output()
-        .unwrap();
-    assert_eq!(r2.status.code(), Some(0));
-
-    let r3 = Command::new(bin)
-        .args([
-            "table",
-            "insert-row",
-            "--no-backup",
-            "--before-row",
-            "1",
-            "--cells",
-            "**BoldInsert**|plain",
-        ])
-        .arg(&doc_default)
-        .output()
-        .unwrap();
-    assert_eq!(r3.status.code(), Some(0));
-
-    let xml_default = read_doc_xml(&doc_default);
-    assert!(xml_default.contains("<w:b/>"));
-    assert!(xml_default.contains("BoldCell"));
-    assert!(xml_default.contains("BoldAppend"));
-    assert!(xml_default.contains("BoldInsert"));
-    assert!(!xml_default.contains("**BoldCell**"));
-    assert!(!xml_default.contains("**BoldAppend**"));
-    assert!(!xml_default.contains("**BoldInsert**"));
-
-    // With --plain: preserves literal **bold** without <w:b/>
-    let doc_plain = dir.join("plain.docx");
-    write_fixture_doc(&doc_plain, base_table);
-
-    for args in [
-        vec![
-            "table",
-            "set-cell",
-            "--no-backup",
-            "--row",
-            "1",
-            "--col",
-            "0",
-            "--text",
-            "**LitCell**",
-            "--plain",
-        ],
-        vec![
-            "table",
-            "append-row",
-            "--no-backup",
-            "--cells",
-            "**LitAppend**|x",
-            "--plain",
-        ],
-        vec![
-            "table",
-            "insert-row",
-            "--no-backup",
-            "--before-row",
-            "1",
-            "--cells",
-            "**LitInsert**|x",
-            "--plain",
-        ],
-    ] {
-        let out = Command::new(bin)
-            .args(args)
-            .arg(&doc_plain)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(0));
-    }
-    let xml_plain = read_doc_xml(&doc_plain);
-    assert!(!xml_plain.contains("<w:b/>"));
-    assert!(xml_plain.contains("**LitCell**"));
-    assert!(xml_plain.contains("**LitAppend**"));
-    assert!(xml_plain.contains("**LitInsert**"));
-
-    // With hidden --markup compatibility flag: succeeds and parses **bold**
-    let doc_compat = dir.join("compat.docx");
-    write_fixture_doc(&doc_compat, base_table);
-    for args in [
-        vec![
-            "table",
-            "set-cell",
-            "--no-backup",
-            "--row",
-            "1",
-            "--col",
-            "0",
-            "--text",
-            "**CompatCell**",
             "--markup",
         ],
         vec![
@@ -383,7 +287,7 @@ fn table_edits_parse_markdown_by_default_respect_plain_and_accept_hidden_markup(
             "append-row",
             "--no-backup",
             "--cells",
-            "**CompatAppend**|x",
+            "**BoldAppend**|x",
             "--markup",
         ],
         vec![
@@ -393,20 +297,25 @@ fn table_edits_parse_markdown_by_default_respect_plain_and_accept_hidden_markup(
             "--before-row",
             "1",
             "--cells",
-            "**CompatInsert**|x",
+            "**BoldInsert**|x",
             "--markup",
         ],
     ] {
         let out = Command::new(bin)
             .args(args)
-            .arg(&doc_compat)
+            .arg(&doc_markup)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0));
     }
-    let xml_compat = read_doc_xml(&doc_compat);
-    assert!(xml_compat.contains("<w:b/>"));
-    assert!(!xml_compat.contains("**CompatCell**"));
+    let xml_markup = read_doc_xml(&doc_markup);
+    assert!(xml_markup.contains("<w:b/>"));
+    assert!(xml_markup.contains("BoldCell"));
+    assert!(xml_markup.contains("BoldAppend"));
+    assert!(xml_markup.contains("BoldInsert"));
+    assert!(!xml_markup.contains("**BoldCell**"));
+    assert!(!xml_markup.contains("**BoldAppend**"));
+    assert!(!xml_markup.contains("**BoldInsert**"));
 }
 
 #[test]

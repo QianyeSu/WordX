@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx};
+
 pub struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -43,4 +45,42 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn write_fixture_doc(path: &Path, body_xml: &str) {
+    create_new_docx(path, &NewDocOptions::default()).unwrap();
+    let mut pkg = DocxPackage::open(path).unwrap();
+    let doc_xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            "{}",
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+        ),
+        body_xml
+    );
+    pkg.set_part_string("word/document.xml", &doc_xml);
+    pkg.save_atomic(
+        path,
+        SaveOptions {
+            session_backup: false,
+            strip_quarantine: false,
+            expected_sha256: None,
+        },
+    )
+    .unwrap();
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_doc_xml(path: &Path) -> String {
+    let pkg = DocxPackage::open(path).unwrap();
+    pkg.read_part_string("word/document.xml").unwrap()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn parse_stderr_json_error(stderr: &[u8]) -> serde_json::Value {
+    let text = String::from_utf8_lossy(stderr);
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("expected valid JSON error on stderr, got {text:?}: {e}"))
 }

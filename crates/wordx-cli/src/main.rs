@@ -1182,17 +1182,14 @@ enum TableCmd {
         /// 0-based column index
         #[arg(long)]
         col: usize,
-        /// New cell text (supports inline Markdown/`$math$` unless `--plain` is set)
+        /// New cell text (or inline Markdown/`$math$` when `--markup` is set)
         #[arg(long)]
         text: String,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Treat `--text` as literal plain text without inline Markdown/math parsing
+        /// Parse inline Markdown (`**bold**`, `*italic*`, `^sup^`, `~sub~`, `$math$`) in `--text`
         #[arg(long)]
-        plain: bool,
-        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
-        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -1217,7 +1214,7 @@ enum TableCmd {
         /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
-        /// Delimited cell values for the new row (split by `--delimiter`; supports inline Markdown/`$math$` unless `--plain` is set)
+        /// Delimited cell values for the new row (split by `--delimiter`)
         #[arg(long)]
         cells: String,
         /// Column delimiter splitting `--cells` (default `|`)
@@ -1226,11 +1223,8 @@ enum TableCmd {
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Treat `--cells` values as literal plain text without inline Markdown/math parsing
+        /// Parse inline Markdown/`$math$` in each cell value
         #[arg(long)]
-        plain: bool,
-        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
-        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -1331,7 +1325,7 @@ enum TableCmd {
         /// 0-based row index before which the new row is inserted (alias `--row`)
         #[arg(long, alias = "row")]
         before_row: usize,
-        /// Delimited cell values for the inserted row (split by `--delimiter`; supports inline Markdown/`$math$` unless `--plain` is set)
+        /// Delimited cell values for the inserted row (split by `--delimiter`)
         #[arg(long)]
         cells: String,
         /// Column delimiter splitting `--cells` (default `|`)
@@ -1340,11 +1334,8 @@ enum TableCmd {
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Treat `--cells` values as literal plain text without inline Markdown/math parsing
+        /// Parse inline Markdown/`$math$` in each cell value
         #[arg(long)]
-        plain: bool,
-        /// Deprecated no-op: inline Markdown/`$math$` is now parsed by default (conflicts with `--plain`)
-        #[arg(long, hide = true, conflicts_with = "plain")]
         markup: bool,
         /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
         #[arg(long)]
@@ -4699,14 +4690,10 @@ fn main() -> ExitCode {
     output::run_with_broken_pipe_guard(run_main)
 }
 
-fn args_request_json<I, S>(args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<std::ffi::OsStr>,
-{
-    let mut iter = args.into_iter().skip(1);
+fn args_request_json(args: &[std::ffi::OsString]) -> bool {
+    let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
-        let Some(s) = arg.as_ref().to_str() else {
+        let Some(s) = arg.to_str() else {
             continue;
         };
         if s == "--" {
@@ -4722,7 +4709,6 @@ where
         } else if s == "--format"
             && let Some(next) = iter.next()
             && next
-                .as_ref()
                 .to_str()
                 .is_some_and(|v| v.eq_ignore_ascii_case("json"))
         {
@@ -4784,7 +4770,8 @@ fn run_main() -> u8 {
                 let _ = err.print();
                 return EXIT_OK;
             }
-            if args_request_json(std::env::args_os()) {
+            let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            if args_request_json(&raw_args) {
                 emit_json_error(err.to_string().trim_end(), EXIT_RUNTIME_ERROR);
             } else {
                 let _ = err.print();
@@ -5582,8 +5569,7 @@ fn run_main() -> u8 {
                 col,
                 text,
                 output,
-                plain,
-                markup: _,
+                markup,
                 track,
                 author,
                 dry_run,
@@ -5596,7 +5582,7 @@ fn run_main() -> u8 {
                 row,
                 col,
                 &text,
-                !plain,
+                markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -5608,8 +5594,7 @@ fn run_main() -> u8 {
                 cells,
                 delimiter,
                 output,
-                plain,
-                markup: _,
+                markup,
                 track,
                 author,
                 dry_run,
@@ -5621,7 +5606,7 @@ fn run_main() -> u8 {
                 table,
                 &cells,
                 &delimiter,
-                !plain,
+                markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -5689,8 +5674,7 @@ fn run_main() -> u8 {
                 cells,
                 delimiter,
                 output,
-                plain,
-                markup: _,
+                markup,
                 track,
                 author,
                 dry_run,
@@ -5703,7 +5687,7 @@ fn run_main() -> u8 {
                 before_row,
                 &cells,
                 &delimiter,
-                !plain,
+                markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -9230,7 +9214,7 @@ mod tests {
     }
 
     #[test]
-    fn global_json_read_conflicts_table_plain_markup_and_list_alias_parse() {
+    fn global_json_read_conflicts_table_markup_opt_in_and_list_alias_parse() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -9281,7 +9265,7 @@ mod tests {
                     .is_err()
                 );
 
-                // Table set-cell / append-row / insert-row: --plain, hidden --markup, and conflict.
+                // Table set-cell / append-row / insert-row keep --markup opt-in.
                 let sc_default = Cli::try_parse_from([
                     "wordx",
                     "table",
@@ -9292,7 +9276,7 @@ mod tests {
                     "--col",
                     "0",
                     "--text",
-                    "**bold**",
+                    "$5.00",
                     "--json",
                 ])
                 .unwrap();
@@ -9300,36 +9284,7 @@ mod tests {
                 assert!(matches!(
                     sc_default.command,
                     Commands::Table {
-                        action: TableCmd::SetCell {
-                            plain: false,
-                            markup: false,
-                            ..
-                        }
-                    }
-                ));
-
-                let sc_plain = Cli::try_parse_from([
-                    "wordx",
-                    "table",
-                    "set-cell",
-                    "paper.docx",
-                    "--row",
-                    "0",
-                    "--col",
-                    "0",
-                    "--text",
-                    "**bold**",
-                    "--plain",
-                ])
-                .unwrap();
-                assert!(matches!(
-                    sc_plain.command,
-                    Commands::Table {
-                        action: TableCmd::SetCell {
-                            plain: true,
-                            markup: false,
-                            ..
-                        }
+                        action: TableCmd::SetCell { markup: false, .. }
                     }
                 ));
 
@@ -9350,61 +9305,44 @@ mod tests {
                 assert!(matches!(
                     sc_markup.command,
                     Commands::Table {
-                        action: TableCmd::SetCell {
-                            plain: false,
-                            markup: true,
-                            ..
-                        }
+                        action: TableCmd::SetCell { markup: true, .. }
                     }
                 ));
 
-                assert!(
-                    Cli::try_parse_from([
-                        "wordx",
-                        "table",
-                        "set-cell",
-                        "paper.docx",
-                        "--row",
-                        "0",
-                        "--col",
-                        "0",
-                        "--text",
-                        "**bold**",
-                        "--plain",
-                        "--markup",
-                    ])
-                    .is_err()
-                );
+                let ar_default = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "append-row",
+                    "paper.docx",
+                    "--cells",
+                    "a_b*c|$5.00",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    ar_default.command,
+                    Commands::Table {
+                        action: TableCmd::AppendRow { markup: false, .. }
+                    }
+                ));
 
-                assert!(
-                    Cli::try_parse_from([
-                        "wordx",
-                        "table",
-                        "append-row",
-                        "paper.docx",
-                        "--cells",
-                        "a|b",
-                        "--plain",
-                        "--markup",
-                    ])
-                    .is_err()
-                );
-
-                assert!(
-                    Cli::try_parse_from([
-                        "wordx",
-                        "table",
-                        "insert-row",
-                        "paper.docx",
-                        "--before-row",
-                        "1",
-                        "--cells",
-                        "a|b",
-                        "--plain",
-                        "--markup",
-                    ])
-                    .is_err()
-                );
+                let ir_markup = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "insert-row",
+                    "paper.docx",
+                    "--before-row",
+                    "1",
+                    "--cells",
+                    "**bold**|x",
+                    "--markup",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    ir_markup.command,
+                    Commands::Table {
+                        action: TableCmd::InsertRow { markup: true, .. }
+                    }
+                ));
 
                 // wordx list list alias for wordx list ls
                 let list_alias =
@@ -9418,21 +9356,26 @@ mod tests {
                 ));
 
                 // args_request_json raw argv detection for clap parse failures
-                assert!(args_request_json(["wordx", "read", "--json", "doc.docx"]));
-                assert!(args_request_json([
+                let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+                    items.iter().map(std::ffi::OsString::from).collect()
+                };
+                assert!(args_request_json(&os(&[
+                    "wordx", "read", "--json", "doc.docx"
+                ])));
+                assert!(args_request_json(&os(&[
                     "wordx", "read", "--format", "json", "doc.docx"
-                ]));
-                assert!(args_request_json([
+                ])));
+                assert!(args_request_json(&os(&[
                     "wordx",
                     "table",
                     "read",
                     "--format=JSON",
                     "doc.docx"
-                ]));
-                assert!(!args_request_json([
+                ])));
+                assert!(!args_request_json(&os(&[
                     "wordx", "read", "--format", "md", "doc.docx"
-                ]));
-                assert!(!args_request_json(["wordx", "read", "--", "--json"]));
+                ])));
+                assert!(!args_request_json(&os(&["wordx", "read", "--", "--json"])));
             })
             .unwrap()
             .join()
