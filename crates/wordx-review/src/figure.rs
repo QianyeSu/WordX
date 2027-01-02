@@ -21,7 +21,7 @@ const DEFAULT_DPI: f64 = 96.0;
 /// ~6.5 inches (standard printable text width on Letter/A4 with 1-inch margins).
 #[cfg(test)]
 const MAX_TEXTWIDTH_EMU: u64 = 5_943_600;
-const IMAGE_REL_TYPE: &str =
+pub(crate) const IMAGE_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1550,16 +1550,8 @@ pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
     next_doc_pr_id_across_parts(&[doc_xml])
 }
 
-/// Returns a unique drawing name across all existing `<wp:docPr>` and `<pic:cNvPr>`
-/// elements in `xml_parts`, appending `_2`, `_3`, ... on collision (e.g., `plot` -> `plot_2`).
-pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> String {
-    let trimmed = requested_name.trim();
-    let base = if trimmed.is_empty() {
-        "Figure"
-    } else {
-        trimmed
-    };
-
+/// Collects all existing `<wp:docPr>` and `<pic:cNvPr>` `name` attributes across `xml_parts`.
+pub(crate) fn collect_drawing_names(xml_parts: &[&str]) -> HashSet<String> {
     let mut existing: HashSet<String> = HashSet::new();
     for part_xml in xml_parts {
         let mut reader = Reader::from_str(part_xml);
@@ -1585,7 +1577,20 @@ pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> Str
             }
         }
     }
+    existing
+}
 
+/// Returns a unique drawing name across all existing `<wp:docPr>` and `<pic:cNvPr>`
+/// elements in `xml_parts`, appending `_2`, `_3`, ... on collision (e.g., `plot` -> `plot_2`).
+pub fn deduplicate_drawing_name(xml_parts: &[&str], requested_name: &str) -> String {
+    let trimmed = requested_name.trim();
+    let base = if trimmed.is_empty() {
+        "Figure"
+    } else {
+        trimmed
+    };
+
+    let existing = collect_drawing_names(xml_parts);
     if !existing.contains(base) {
         return base.to_string();
     }

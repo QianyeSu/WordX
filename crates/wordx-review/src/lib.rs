@@ -123,8 +123,10 @@ pub use lint::{
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
-    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, MarkdownView,
-    ParsedFrontmatter, append_markdown_to_pkg_ext, export_markdown_with_ext_opts,
+    DEFAULT_MAX_MD_IMAGE_BYTES, DEFAULT_MAX_MD_TOTAL_MEDIA_BYTES, ExportMarkdownExtOptions,
+    ExportMarkdownOptions, ExportMarkdownResult, MarkdownImageLimits, MarkdownImageResolution,
+    MarkdownView, ParsedFrontmatter, ResolvedMarkdownImage, append_markdown_to_pkg_ext,
+    append_markdown_to_pkg_ext_with_image_resolver, export_markdown_with_ext_opts,
     parse_yaml_frontmatter,
 };
 pub use merge::{

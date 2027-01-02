@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_pkg::{DocxPackage, SaveReport};
@@ -11,10 +12,11 @@ use wordx_review::edit::{
 };
 use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
-    EditOptions, ParaSelector, ParsedFrontmatter, RichMode, ScopeQuery, SplitParaOptions,
-    append_markdown_to_pkg_ext, edit_delete_paragraph, edit_insert_paragraph, edit_split_paragraph,
-    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
-    table_set_cell, toggle_checkbox,
+    EditOptions, MarkdownImageLimits, MarkdownImageResolution, ParaSelector, ParsedFrontmatter,
+    ResolvedMarkdownImage, ReviewError, RichMode, ScopeQuery, SplitParaOptions,
+    append_markdown_to_pkg_ext_with_image_resolver, edit_delete_paragraph, edit_insert_paragraph,
+    edit_split_paragraph, ensure_comments_in_content_types, ensure_comments_in_rels,
+    parse_comments, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, TableRowSpan, parse_table_structure};
 
@@ -462,6 +464,160 @@ pub fn cmd_edit_insert(
     Ok(())
 }
 
+fn has_unsupported_image_uri_scheme(url: &str) -> bool {
+    if url.contains("://") {
+        return true;
+    }
+    if let Some((prefix, _)) = url.split_once(':') {
+        // Allow single-letter Windows drive prefixes like `C:\...` or `C:/...`; reject URI schemes such as `data:` or `mailto:`.
+        if prefix.len() > 1
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn markdown_image_base_dir(
+    md_file: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = resource_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(parent) = md_file.and_then(Path::parent)
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
+pub(crate) fn resolve_local_markdown_image(
+    url: &str,
+    base_dir: &Path,
+    max_image_bytes: usize,
+    sandbox: Option<&crate::mcp::McpSandbox>,
+) -> Result<MarkdownImageResolution, ReviewError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: "skipped image with empty URL".to_string(),
+        });
+    }
+    if has_unsupported_image_uri_scheme(trimmed) {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: format!("skipped image '{trimmed}': unsupported URI scheme"),
+        });
+    }
+
+    let raw_candidate = base_dir.join(trimmed);
+    let resolved_path = if let Some(sb) = sandbox {
+        match sb.check_read_path(&raw_candidate) {
+            Ok(canon) => canon,
+            Err(first_err) => {
+                if trimmed.contains("%20") {
+                    let alt_candidate = base_dir.join(trimmed.replace("%20", " "));
+                    match sb.check_read_path(&alt_candidate) {
+                        Ok(canon) => canon,
+                        Err(_) => {
+                            return Ok(MarkdownImageResolution::Skipped {
+                                reason: format!("image '{trimmed}': {first_err}"),
+                            });
+                        }
+                    }
+                } else {
+                    return Ok(MarkdownImageResolution::Skipped {
+                        reason: format!("image '{trimmed}': {first_err}"),
+                    });
+                }
+            }
+        }
+    } else if raw_candidate.is_file() {
+        raw_candidate
+    } else if trimmed.contains("%20") {
+        let alt_candidate = base_dir.join(trimmed.replace("%20", " "));
+        if alt_candidate.is_file() {
+            alt_candidate
+        } else {
+            raw_candidate
+        }
+    } else {
+        raw_candidate
+    };
+
+    let meta = match fs::metadata(&resolved_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return Ok(MarkdownImageResolution::Skipped {
+                reason: format!(
+                    "image '{trimmed}': cannot access '{}': {e}",
+                    resolved_path.display()
+                ),
+            });
+        }
+    };
+    if !meta.is_file() {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: format!(
+                "image '{trimmed}': '{}' is not a regular file",
+                resolved_path.display()
+            ),
+        });
+    }
+    if meta.len() > max_image_bytes as u64 {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: format!(
+                "image '{trimmed}': size {} bytes exceeds per-image cap of {max_image_bytes} bytes",
+                meta.len()
+            ),
+        });
+    }
+
+    let file = match fs::File::open(&resolved_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(MarkdownImageResolution::Skipped {
+                reason: format!(
+                    "image '{trimmed}': cannot open '{}': {e}",
+                    resolved_path.display()
+                ),
+            });
+        }
+    };
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_image_bytes));
+    if let Err(e) = file
+        .take((max_image_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: format!(
+                "image '{trimmed}': failed reading '{}': {e}",
+                resolved_path.display()
+            ),
+        });
+    }
+    if bytes.len() > max_image_bytes {
+        return Ok(MarkdownImageResolution::Skipped {
+            reason: format!(
+                "image '{trimmed}': size exceeds per-image cap of {max_image_bytes} bytes"
+            ),
+        });
+    }
+
+    let name = resolved_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    Ok(MarkdownImageResolution::Resolved(ResolvedMarkdownImage {
+        bytes,
+        name,
+    }))
+}
+
 #[derive(Debug, Serialize)]
 pub struct AppendMdReportJson {
     #[serde(flatten)]
@@ -469,6 +625,10 @@ pub struct AppendMdReportJson {
     pub footnotes_inserted: usize,
     pub callouts_inserted: usize,
     pub task_items_inserted: usize,
+    pub images_embedded: usize,
+    pub images_skipped: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frontmatter: Option<ParsedFrontmatter>,
 }
@@ -480,11 +640,15 @@ impl From<AppendMarkdownExtReport> for AppendMdReportJson {
             footnotes_inserted: r.footnotes_inserted,
             callouts_inserted: r.callouts_inserted,
             task_items_inserted: r.task_items_inserted,
+            images_embedded: r.images_embedded,
+            images_skipped: r.images_skipped,
+            image_warnings: r.image_warnings,
             frontmatter: r.frontmatter,
         }
     }
 }
 
+#[cfg(test)]
 pub fn apply_edit_append_md(
     pkg: &mut DocxPackage,
     md_str: Option<&str>,
@@ -493,9 +657,11 @@ pub fn apply_edit_append_md(
     track: bool,
     author: &str,
 ) -> Result<AppendMarkdownReport, String> {
-    apply_edit_append_md_ext(pkg, md_str, md_file, after, track, author).map(|r| r.base)
+    apply_edit_append_md_ext_with_opts(pkg, md_str, md_file, None, after, track, author, None)
+        .map(|r| r.base)
 }
 
+#[cfg(test)]
 pub fn apply_edit_append_md_ext(
     pkg: &mut DocxPackage,
     md_str: Option<&str>,
@@ -503,6 +669,20 @@ pub fn apply_edit_append_md_ext(
     after: Option<&str>,
     track: bool,
     author: &str,
+) -> Result<AppendMarkdownExtReport, String> {
+    apply_edit_append_md_ext_with_opts(pkg, md_str, md_file, None, after, track, author, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_edit_append_md_ext_with_opts(
+    pkg: &mut DocxPackage,
+    md_str: Option<&str>,
+    md_file: Option<&Path>,
+    resource_dir: Option<&Path>,
+    after: Option<&str>,
+    track: bool,
+    author: &str,
+    sandbox: Option<&crate::mcp::McpSandbox>,
 ) -> Result<AppendMarkdownExtReport, String> {
     let md_content = match (md_str, md_file) {
         (Some(s), None) => s.to_string(),
@@ -515,8 +695,10 @@ pub fn apply_edit_append_md_ext(
             return Err("specify exactly one of --md or --md-file".to_string());
         }
     };
+    let base_dir = markdown_image_base_dir(md_file, resource_dir);
+    let limits = MarkdownImageLimits::default();
     let mut store = PkgStore(pkg);
-    append_markdown_to_pkg_ext(
+    append_markdown_to_pkg_ext_with_image_resolver(
         &mut store,
         &md_content,
         &AppendMarkdownExtOptions {
@@ -529,6 +711,8 @@ pub fn apply_edit_append_md_ext(
             no_trailing_empty_para: false,
             apply_frontmatter_to_core: true,
         },
+        limits,
+        |url| resolve_local_markdown_image(url, &base_dir, limits.max_image_bytes, sandbox),
     )
     .map_err(|e| e.to_string())
 }
@@ -539,6 +723,7 @@ pub fn cmd_edit_append_md(
     output: Option<&Path>,
     md: Option<&str>,
     md_file: Option<&Path>,
+    resource_dir: Option<&Path>,
     after: Option<&str>,
     track: bool,
     author: &str,
@@ -548,7 +733,16 @@ pub fn cmd_edit_append_md(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_edit_append_md_ext(&mut pkg, md, md_file, after, track, author)?;
+    let rep = apply_edit_append_md_ext_with_opts(
+        &mut pkg,
+        md,
+        md_file,
+        resource_dir,
+        after,
+        track,
+        author,
+        None,
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     #[derive(Serialize)]
@@ -573,8 +767,16 @@ pub fn cmd_edit_append_md(
             .as_deref()
             .map(|d| format!(" -> {d}"))
             .unwrap_or_default();
+        let img_part = if out.report.images_embedded > 0 || out.report.images_skipped > 0 {
+            format!(
+                ", images_embedded={}, images_skipped={}",
+                out.report.images_embedded, out.report.images_skipped
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "{prefix} Appended Markdown (paras={}, headings={}, lists={}, tables={}, math={}, footnotes={}, callouts={}, tasks={}, track={}){tail}",
+            "{prefix} Appended Markdown (paras={}, headings={}, lists={}, tables={}, math={}, footnotes={}, callouts={}, tasks={}{img_part}, track={}){tail}",
             out.report.base.paragraphs_inserted,
             out.report.base.headings_inserted,
             out.report.base.lists_inserted,
@@ -2204,5 +2406,142 @@ mod tests {
             backup_path.is_file(),
             "session_backup=true must create backup"
         );
+    }
+
+    fn test_png_bytes() -> Vec<u8> {
+        let mut b = Vec::with_capacity(33);
+        b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&640u32.to_be_bytes());
+        b.extend_from_slice(&320u32.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    fn test_jpeg_bytes() -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        b.extend_from_slice(&240u16.to_be_bytes());
+        b.extend_from_slice(&480u16.to_be_bytes());
+        b.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    fn test_svg_bytes() -> Vec<u8> {
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160"/></svg>"#
+            .to_vec()
+    }
+
+    #[test]
+    fn cli_new_from_md_append_md_and_batch_embed_local_images() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_md_local_images");
+        let dir = _dir_guard.path();
+        let assets = dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("chart.png"), test_png_bytes()).unwrap();
+        fs::write(assets.join("photo.jpg"), test_jpeg_bytes()).unwrap();
+        fs::write(assets.join("diagram.svg"), test_svg_bytes()).unwrap();
+
+        let md_path = dir.join("draft.md");
+        fs::write(
+            &md_path,
+            concat!(
+                "# Technical Report\n\n",
+                "![Chart](assets/chart.png)\n\n",
+                "![Photo](assets/photo.jpg)\n\n",
+                "![Diagram](assets/diagram.svg)\n\n",
+                "Missing ![Missing](assets/missing.png) and remote ![Ext](https://example.org/pic.png).\n",
+            ),
+        )
+        .unwrap();
+
+        // 1. `wordx new --from-md` embeds PNG, JPEG, and SVG relative to draft.md.
+        let out_new = dir.join("report.docx");
+        let new_rep = crate::commands::apply_new_from_md(
+            &out_new,
+            Some(&md_path),
+            None,
+            "blank",
+            "a4",
+            Some("Report"),
+            Some("Author"),
+            true,
+        )
+        .unwrap();
+        let md_rep = new_rep.markdown.unwrap();
+        assert_eq!(md_rep.images_embedded, 3);
+        assert_eq!(md_rep.images_skipped, 1);
+        assert_eq!(md_rep.image_warnings.len(), 1);
+
+        let pkg = DocxPackage::open(&out_new).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let rels_xml = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        let ct_xml = pkg.read_part_string("[Content_Types].xml").unwrap();
+        wordx_span::verify_well_formed_xml(&doc_xml).unwrap();
+        assert!(pkg.has_part("word/media/image1.png"));
+        assert!(pkg.has_part("word/media/image2.jpg"));
+        assert!(pkg.has_part("word/media/image3.svg"));
+        assert!(ct_xml.contains(r#"Extension="png""#));
+        assert!(ct_xml.contains(r#"Extension="jpg""#));
+        assert!(ct_xml.contains(r#"Extension="svg""#));
+        assert!(rels_xml.contains(r#"Target="https://example.org/pic.png""#));
+        assert!(doc_xml.contains("[Image: Missing (assets/missing.png)]"));
+        let figs = wordx_review::list_figures(&doc_xml, Some(&rels_xml)).unwrap();
+        assert_eq!(figs.len(), 3);
+        let dupes =
+            wordx_review::find_duplicate_docpr_ids(&[("word/document.xml", &doc_xml)]).unwrap();
+        assert!(dupes.is_empty());
+
+        // 2. `wordx edit append-md` with inline `--md`, `--resource-dir`, and `--track`.
+        let mut pkg2 = DocxPackage::open(&out_new).unwrap();
+        let app_rep = apply_edit_append_md_ext_with_opts(
+            &mut pkg2,
+            Some("Inline ![Badge](chart.png) inside tracked sentence."),
+            None,
+            Some(&assets),
+            None,
+            true,
+            "Reviewer",
+            None,
+        )
+        .unwrap();
+        assert_eq!(app_rep.images_embedded, 1);
+        assert_eq!(app_rep.images_skipped, 0);
+        let doc2 = pkg2.read_part_string("word/document.xml").unwrap();
+        wordx_span::verify_well_formed_xml(&doc2).unwrap();
+        assert!(doc2.contains("<w:ins "));
+        assert!(pkg2.has_part("word/media/image4.png"));
+
+        // 3. Batch `append_md` with `resource_dir` embeds local image.
+        let out_batch = dir.join("batch_out.docx");
+        let script: crate::batch::BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "append_md",
+                    "md": "![Batch SVG](diagram.svg)",
+                    "resource_dir": assets.display().to_string()
+                }
+            ]
+        }))
+        .unwrap();
+        let summary = crate::batch::execute_batch_script(
+            &out_new,
+            Some(&out_batch),
+            script,
+            None,
+            "Tester",
+            None,
+            CommitOptions {
+                session_backup: false,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.ops_executed, 1);
+        let pkg_b = DocxPackage::open(&out_batch).unwrap();
+        assert!(pkg_b.has_part("word/media/image4.svg"));
     }
 }
