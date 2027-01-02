@@ -479,18 +479,6 @@ pub fn add_note(
     })
 }
 
-/// Deletes a footnote or endnote (`w:id="id"`) from both `word/document.xml`
-/// and `word/footnotes.xml` / `word/endnotes.xml` via surgical `PatchSet`.
-/// Refuses deletion if live citations exist inside the note (`allow_citation_delete = false`).
-pub fn delete_note(
-    doc_xml: &str,
-    notes_xml: &str,
-    id: u64,
-    kind: NoteKind,
-) -> Result<(String, String), ReviewError> {
-    delete_note_with_opts(doc_xml, notes_xml, id, kind, false)
-}
-
 /// Deletes a footnote or endnote (`w:id="id"`) with explicit `allow_citation_delete` guard.
 pub fn delete_note_with_opts(
     doc_xml: &str,
@@ -1677,11 +1665,12 @@ mod tests {
         assert_eq!(listed[1].id, 2);
         assert_eq!(listed[1].text, "See Methods for details.");
 
-        let (del_doc, del_notes) = delete_note(
+        let (del_doc, del_notes) = delete_note_with_opts(
             &res2.updated_doc_xml,
             &res2.updated_notes_xml,
             1,
             NoteKind::Footnote,
+            false,
         )
         .unwrap();
         let after_del = list_notes(&del_notes, &del_doc, NoteKind::Footnote).unwrap();
@@ -1751,7 +1740,7 @@ mod tests {
             r#"</w:p></w:footnote></w:footnotes>"#
         );
 
-        let err = delete_note(doc, notes, 1, NoteKind::Footnote).unwrap_err();
+        let err = delete_note_with_opts(doc, notes, 1, NoteKind::Footnote, false).unwrap_err();
         assert!(err.to_string().contains("managed citation fields"));
 
         let (doc2, notes2) =
@@ -1941,7 +1930,8 @@ mod tests {
             r#"</w:endnotes>"#
         );
 
-        let (doc1, fn1) = delete_note(doc, footnotes, 1, NoteKind::Footnote).unwrap();
+        let (doc1, fn1) =
+            delete_note_with_opts(doc, footnotes, 1, NoteKind::Footnote, false).unwrap();
         verify_well_formed_xml(&doc1).unwrap();
         verify_well_formed_xml(&fn1).unwrap();
         assert_eq!(doc1.matches("</w:footnoteReference>").count(), 1);
@@ -1950,13 +1940,14 @@ mod tests {
         assert!(doc1.contains(r#"<w:footnoteReference w:id="2"></w:footnoteReference>"#));
         assert!(doc1.contains(r#"<w:endnoteReference w:id="1"></w:endnoteReference>"#));
 
-        let (doc2, fn2) = delete_note(&doc1, &fn1, 2, NoteKind::Footnote).unwrap();
+        let (doc2, fn2) = delete_note_with_opts(&doc1, &fn1, 2, NoteKind::Footnote, false).unwrap();
         verify_well_formed_xml(&doc2).unwrap();
         verify_well_formed_xml(&fn2).unwrap();
         assert!(!doc2.contains("w:footnoteReference"));
         assert!(!doc2.contains("</w:footnoteReference>"));
 
-        let (doc3, en1) = delete_note(&doc2, endnotes, 1, NoteKind::Endnote).unwrap();
+        let (doc3, en1) =
+            delete_note_with_opts(&doc2, endnotes, 1, NoteKind::Endnote, false).unwrap();
         verify_well_formed_xml(&doc3).unwrap();
         verify_well_formed_xml(&en1).unwrap();
         assert!(!doc3.contains("w:endnoteReference"));

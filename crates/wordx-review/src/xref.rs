@@ -582,6 +582,27 @@ fn compute_group_mapping(
     (map, num_pairs, label_pairs)
 }
 
+fn join_formatted_range_parts(parts: &[String], chinese_style: bool) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => {
+            if chinese_style {
+                format!("{first}和{second}")
+            } else {
+                format!("{first} and {second}")
+            }
+        }
+        [init @ .., last] => {
+            if chinese_style {
+                format!("{}和{last}", init.join("、"))
+            } else {
+                format!("{}, and {last}", init.join(", "))
+            }
+        }
+    }
+}
+
 fn format_flat_list_and_ranges(
     nums: &[usize],
     prefix: &str,
@@ -611,31 +632,7 @@ fn format_flat_list_and_ranges(
         i += 1;
     }
 
-    if chinese_style {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{}和{}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}和{last}", parts.join("、"))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    } else {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{} and {}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}, and {last}", parts.join(", "))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    }
+    join_formatted_range_parts(&parts, chinese_style)
 }
 
 fn detect_preferred_range_sep(expr: &str) -> &'static str {
@@ -905,31 +902,7 @@ fn rewrite_chapter_label_expr(
     }
 
     let use_cn = is_chinese && !trimmed.contains("and");
-    Some(if use_cn {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{}和{}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}和{last}", parts.join("、"))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    } else {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{} and {}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}, and {last}", parts.join(", "))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    })
+    Some(join_formatted_range_parts(&parts, use_cn))
 }
 
 fn same_sdt_container(sdt_contents: &[(ByteSpan, bool)], a: ByteSpan, b: ByteSpan) -> bool {
@@ -1587,81 +1560,9 @@ pub fn sync_figures_auto_with_opts(
     opts: &EditOptions,
     xref_opts: &XrefOptions,
 ) -> Result<(String, FigureSyncReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_figure_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    let parsed_labels: Vec<LabelKey> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok())
-        .collect();
-    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
-    let (id_map, mapping_pairs, label_pairs) = compute_group_mapping(&parsed_labels, mode);
-
-    if blocks.is_empty() {
-        let (after_native, native_rep) = sync_native_xrefs(doc_xml)?;
-        let working_xml = if native_rep.seq_updated + native_rep.ref_updated > 0 {
-            after_native
-        } else {
-            doc_xml.to_string()
-        };
-        return Ok((
-            working_xml,
-            FigureSyncReport {
-                scope,
-                numbering_mode: mode.as_str().to_string(),
-                figures_detected: 0,
-                number_mapping: mapping_pairs,
-                label_mapping: label_pairs,
-                replacements: 0,
-                paragraphs_modified: 0,
-                changes: Vec::new(),
-                dangling_refs: native_rep.broken_refs,
-                native_xrefs_updated: native_rep.seq_updated + native_rep.ref_updated,
-            },
-        ));
-    }
-
-    let ref_re = build_figure_prose_regex(
-        xref_opts.custom_label.as_deref(),
-        mode == NumberingMode::Chapter,
-    )?;
-
-    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
-        .iter()
-        .map(|b| CaptionBlockRef {
-            caption_para: b.caption_para,
-            secondary_caption_para: b.secondary_caption_para,
-            bookmark_name: b.bookmark_name.as_deref(),
-            seq_field_idx: b.seq_field_idx,
-        })
-        .collect();
-    let (final_xml, changes, dangling_refs, modified_paras_count, native_xrefs_updated) =
-        sync_fig_or_table_mentions(
-            doc_xml,
-            &index,
-            &block_refs,
-            &parsed_labels,
-            &id_map,
-            mode,
-            LinkTargetKind::Figure(scope),
-            &ref_re,
-            opts,
-        )?;
-
-    Ok((
-        final_xml,
-        FigureSyncReport {
-            scope,
-            numbering_mode: mode.as_str().to_string(),
-            figures_detected: blocks.len(),
-            number_mapping: mapping_pairs,
-            label_mapping: label_pairs,
-            replacements: changes.len(),
-            paragraphs_modified: modified_paras_count,
-            changes,
-            dangling_refs,
-            native_xrefs_updated,
-        },
-    ))
+    let (xml, outcome) =
+        sync_caption_domain_auto_with_opts(doc_xml, CaptionDomain::figure(scope), opts, xref_opts)?;
+    Ok((xml, outcome.into_figure_report(scope)))
 }
 
 /// Backward-compatible wrapper using `XrefOptions::default()`.
@@ -1848,43 +1749,15 @@ pub fn reorder_figures_by_label(
     opts: &EditOptions,
     xref_opts: &XrefOptions,
 ) -> Result<(String, FigureReorderReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_figure_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    if blocks.is_empty() {
-        return Err(ReviewError::Edit(format!(
-            "no {:?} figure blocks detected in document",
-            scope
-        )));
-    }
-
-    let items: Vec<(LabelKey, ByteSpan)> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok().map(|k| (k, b.span)))
-        .collect();
-    let (reordered_xml, del_nums, del_labels, phys_nums, phys_labels) =
-        apply_block_reorder_by_label(
-            doc_xml,
-            "figure",
-            &items,
-            new_order,
-            delete_labels,
-            xref_opts.chapter.as_deref(),
-        )?;
-
-    let (synced_xml, sync_rep) =
-        sync_figures_auto_with_opts(&reordered_xml, scope, opts, xref_opts)?;
-
-    Ok((
-        synced_xml,
-        FigureReorderReport {
-            scope,
-            deleted: del_nums,
-            deleted_labels: del_labels,
-            physical_order_before: phys_nums,
-            physical_labels_before: phys_labels,
-            sync: sync_rep,
-        },
-    ))
+    let (xml, outcome) = reorder_caption_domain_by_label(
+        doc_xml,
+        CaptionDomain::figure(scope),
+        new_order,
+        delete_labels,
+        opts,
+        xref_opts,
+    )?;
+    Ok((xml, outcome.into_figure_report(scope)))
 }
 
 /// Backward-compatible wrapper taking numeric IDs.
@@ -1916,59 +1789,9 @@ pub fn link_figure_xrefs_with_opts(
     scope: FigureScope,
     xref_opts: &XrefOptions,
 ) -> Result<(String, LinkXrefReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_figure_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    if blocks.is_empty() {
-        return Ok((
-            doc_xml.to_string(),
-            LinkXrefReport {
-                scope,
-                captions_linked: 0,
-                prose_refs_linked: 0,
-                bookmarks_created: Vec::new(),
-            },
-        ));
-    }
-
-    let parsed_labels: Vec<LabelKey> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok())
-        .collect();
-    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
-
-    let cap_re = build_figure_caption_regex(xref_opts.custom_label.as_deref())?;
-    let prose_single_re = build_figure_single_link_regex(
-        xref_opts.custom_label.as_deref(),
-        mode == NumberingMode::Chapter,
-    )?;
-    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
-        .iter()
-        .map(|b| CaptionBlockRef {
-            caption_para: b.caption_para,
-            secondary_caption_para: b.secondary_caption_para,
-            bookmark_name: b.bookmark_name.as_deref(),
-            seq_field_idx: b.seq_field_idx,
-        })
-        .collect();
-    let (updated, captions_linked, prose_refs_linked, bookmarks_created) = link_caption_xrefs_core(
-        doc_xml,
-        &index,
-        &block_refs,
-        &parsed_labels,
-        LinkTargetKind::Figure(scope),
-        &cap_re,
-        &prose_single_re,
-    )?;
-
-    Ok((
-        updated,
-        LinkXrefReport {
-            scope,
-            captions_linked,
-            prose_refs_linked,
-            bookmarks_created,
-        },
-    ))
+    let (xml, outcome) =
+        link_caption_domain_xrefs_with_opts(doc_xml, CaptionDomain::figure(scope), xref_opts)?;
+    Ok((xml, outcome.into_figure_report(scope)))
 }
 
 /// Backward-compatible wrapper using `XrefOptions::default()`.
@@ -1979,20 +1802,19 @@ pub fn link_figure_xrefs(
     link_figure_xrefs_with_opts(doc_xml, scope, &XrefOptions::default())
 }
 
+fn is_single_xref_expr(expr: &str, strip_supp_prefix: bool) -> bool {
+    let candidate = if strip_supp_prefix {
+        expr.strip_prefix(['S', 's']).unwrap_or(expr)
+    } else {
+        expr
+    };
+    (!strip_supp_prefix || !candidate.is_empty())
+        && !candidate.contains(['–', '至', '~', ',', '、', '和'])
+        && !candidate.contains(" and ")
+}
+
 fn adjust_fig_word_plurality(word: &str, new_expr: &str) -> String {
-    let stripped = new_expr
-        .strip_prefix('S')
-        .or_else(|| new_expr.strip_prefix('s'))
-        .unwrap_or(new_expr);
-    let is_single = !stripped.is_empty()
-        && !stripped.contains('–')
-        && !stripped.contains('至')
-        && !stripped.contains('~')
-        && !stripped.contains(',')
-        && !stripped.contains('、')
-        && !stripped.contains(" and ")
-        && !stripped.contains('和');
-    if is_single {
+    if is_single_xref_expr(new_expr, true) {
         match word {
             "Figs." => "Fig.".to_string(),
             "Figs" => "Fig".to_string(),
@@ -2343,81 +2165,9 @@ pub fn sync_tables_auto_with_opts(
     opts: &EditOptions,
     xref_opts: &XrefOptions,
 ) -> Result<(String, TableSyncReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_table_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    let parsed_labels: Vec<LabelKey> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok())
-        .collect();
-    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
-    let (id_map, mapping_pairs, label_pairs) = compute_group_mapping(&parsed_labels, mode);
-
-    if blocks.is_empty() {
-        let (after_native, native_rep) = sync_native_xrefs(doc_xml)?;
-        let working_xml = if native_rep.seq_updated + native_rep.ref_updated > 0 {
-            after_native
-        } else {
-            doc_xml.to_string()
-        };
-        return Ok((
-            working_xml,
-            TableSyncReport {
-                scope,
-                numbering_mode: mode.as_str().to_string(),
-                tables_detected: 0,
-                number_mapping: mapping_pairs,
-                label_mapping: label_pairs,
-                replacements: 0,
-                paragraphs_modified: 0,
-                changes: Vec::new(),
-                dangling_refs: native_rep.broken_refs,
-                native_xrefs_updated: native_rep.seq_updated + native_rep.ref_updated,
-            },
-        ));
-    }
-
-    let ref_re = build_table_prose_regex(
-        xref_opts.custom_label.as_deref(),
-        mode == NumberingMode::Chapter,
-    )?;
-
-    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
-        .iter()
-        .map(|b| CaptionBlockRef {
-            caption_para: b.caption_para,
-            secondary_caption_para: b.secondary_caption_para,
-            bookmark_name: b.bookmark_name.as_deref(),
-            seq_field_idx: b.seq_field_idx,
-        })
-        .collect();
-    let (final_xml, changes, dangling_refs, modified_paras_count, native_xrefs_updated) =
-        sync_fig_or_table_mentions(
-            doc_xml,
-            &index,
-            &block_refs,
-            &parsed_labels,
-            &id_map,
-            mode,
-            LinkTargetKind::Table(scope),
-            &ref_re,
-            opts,
-        )?;
-
-    Ok((
-        final_xml,
-        TableSyncReport {
-            scope,
-            numbering_mode: mode.as_str().to_string(),
-            tables_detected: blocks.len(),
-            number_mapping: mapping_pairs,
-            label_mapping: label_pairs,
-            replacements: changes.len(),
-            paragraphs_modified: modified_paras_count,
-            changes,
-            dangling_refs,
-            native_xrefs_updated,
-        },
-    ))
+    let (xml, outcome) =
+        sync_caption_domain_auto_with_opts(doc_xml, CaptionDomain::table(scope), opts, xref_opts)?;
+    Ok((xml, outcome.into_table_report(scope)))
 }
 
 /// Backward-compatible wrapper using `XrefOptions::default()`.
@@ -2430,19 +2180,7 @@ pub fn sync_tables_auto(
 }
 
 fn adjust_table_word_plurality(word: &str, new_expr: &str) -> String {
-    let stripped = new_expr
-        .strip_prefix('S')
-        .or_else(|| new_expr.strip_prefix('s'))
-        .unwrap_or(new_expr);
-    let is_single = !stripped.is_empty()
-        && !stripped.contains('–')
-        && !stripped.contains('至')
-        && !stripped.contains('~')
-        && !stripped.contains(',')
-        && !stripped.contains('、')
-        && !stripped.contains(" and ")
-        && !stripped.contains('和');
-    if is_single {
+    if is_single_xref_expr(new_expr, true) {
         match word {
             "Tables" => "Table".to_string(),
             "tables" => "table".to_string(),
@@ -2466,43 +2204,15 @@ pub fn reorder_tables_by_label(
     opts: &EditOptions,
     xref_opts: &XrefOptions,
 ) -> Result<(String, TableReorderReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_table_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    if blocks.is_empty() {
-        return Err(ReviewError::Edit(format!(
-            "no {:?} table blocks detected in document",
-            scope
-        )));
-    }
-
-    let items: Vec<(LabelKey, ByteSpan)> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok().map(|k| (k, b.span)))
-        .collect();
-    let (reordered_xml, del_nums, del_labels, phys_nums, phys_labels) =
-        apply_block_reorder_by_label(
-            doc_xml,
-            "table",
-            &items,
-            new_order,
-            delete_labels,
-            xref_opts.chapter.as_deref(),
-        )?;
-
-    let (synced_xml, sync_rep) =
-        sync_tables_auto_with_opts(&reordered_xml, scope, opts, xref_opts)?;
-
-    Ok((
-        synced_xml,
-        TableReorderReport {
-            scope,
-            deleted: del_nums,
-            deleted_labels: del_labels,
-            physical_order_before: phys_nums,
-            physical_labels_before: phys_labels,
-            sync: sync_rep,
-        },
-    ))
+    let (xml, outcome) = reorder_caption_domain_by_label(
+        doc_xml,
+        CaptionDomain::table(scope),
+        new_order,
+        delete_labels,
+        opts,
+        xref_opts,
+    )?;
+    Ok((xml, outcome.into_table_report(scope)))
 }
 
 /// Backward-compatible wrapper using numeric IDs.
@@ -2532,59 +2242,9 @@ pub fn link_table_xrefs_with_opts(
     scope: TableScope,
     xref_opts: &XrefOptions,
 ) -> Result<(String, LinkTableXrefReport), ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let blocks = detect_table_blocks_with_opts(doc_xml, &index, scope, xref_opts)?;
-    if blocks.is_empty() {
-        return Ok((
-            doc_xml.to_string(),
-            LinkTableXrefReport {
-                scope,
-                captions_linked: 0,
-                prose_refs_linked: 0,
-                bookmarks_created: Vec::new(),
-            },
-        ));
-    }
-
-    let parsed_labels: Vec<LabelKey> = blocks
-        .iter()
-        .filter_map(|b| LabelKey::parse(&b.label).ok())
-        .collect();
-    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
-
-    let cap_re = build_table_caption_regex(xref_opts.custom_label.as_deref())?;
-    let prose_single_re = build_table_single_link_regex(
-        xref_opts.custom_label.as_deref(),
-        mode == NumberingMode::Chapter,
-    )?;
-    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
-        .iter()
-        .map(|b| CaptionBlockRef {
-            caption_para: b.caption_para,
-            secondary_caption_para: b.secondary_caption_para,
-            bookmark_name: b.bookmark_name.as_deref(),
-            seq_field_idx: b.seq_field_idx,
-        })
-        .collect();
-    let (updated, captions_linked, prose_refs_linked, bookmarks_created) = link_caption_xrefs_core(
-        doc_xml,
-        &index,
-        &block_refs,
-        &parsed_labels,
-        LinkTargetKind::Table(scope),
-        &cap_re,
-        &prose_single_re,
-    )?;
-
-    Ok((
-        updated,
-        LinkTableXrefReport {
-            scope,
-            captions_linked,
-            prose_refs_linked,
-            bookmarks_created,
-        },
-    ))
+    let (xml, outcome) =
+        link_caption_domain_xrefs_with_opts(doc_xml, CaptionDomain::table(scope), xref_opts)?;
+    Ok((xml, outcome.into_table_report(scope)))
 }
 
 /// Backward-compatible wrapper using `XrefOptions::default()`.
@@ -3692,31 +3352,7 @@ fn format_eq_mapped_chapter(
         i = end_idx + 1;
     }
 
-    let joined = if use_cn {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{}和{}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}和{last}", parts.join("、"))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    } else {
-        match parts.len() {
-            1 => parts[0].clone(),
-            2 => format!("{} and {}", parts[0], parts[1]),
-            _ => {
-                if let Some(last) = parts.pop() {
-                    format!("{}, and {last}", parts.join(", "))
-                } else {
-                    String::new()
-                }
-            }
-        }
-    };
+    let joined = join_formatted_range_parts(&parts, use_cn);
 
     match paren_style {
         EqParenStyle::OuterParen(o, c) => format!("{o}{joined}{c}"),
@@ -3725,14 +3361,7 @@ fn format_eq_mapped_chapter(
 }
 
 fn adjust_eq_word_plurality(word: &str, new_expr: &str) -> String {
-    let is_single = !new_expr.contains('–')
-        && !new_expr.contains('至')
-        && !new_expr.contains('~')
-        && !new_expr.contains(',')
-        && !new_expr.contains('、')
-        && !new_expr.contains(" and ")
-        && !new_expr.contains('和');
-    if is_single {
+    if is_single_xref_expr(new_expr, false) {
         match word {
             "Eqs." => "Eq.".to_string(),
             "Eqs" => "Eq".to_string(),
@@ -6972,6 +6601,360 @@ impl LinkTargetKind {
             Self::Table(_) => adjust_table_word_plurality(word, new_expr),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct CaptionDomain {
+    target: LinkTargetKind,
+    build_caption_regex: fn(Option<&str>) -> Result<CachedRegex, ReviewError>,
+    build_prose_regex: fn(Option<&str>, bool) -> Result<CachedRegex, ReviewError>,
+    build_single_link_regex: fn(Option<&str>, bool) -> Result<CachedRegex, ReviewError>,
+}
+
+struct DetectedCaptionBlock {
+    label: String,
+    span: ByteSpan,
+    caption_para: usize,
+    secondary_caption_para: Option<usize>,
+    bookmark_name: Option<String>,
+    seq_field_idx: Option<usize>,
+}
+
+impl DetectedCaptionBlock {
+    fn as_block_ref(&self) -> CaptionBlockRef<'_> {
+        CaptionBlockRef {
+            caption_para: self.caption_para,
+            secondary_caption_para: self.secondary_caption_para,
+            bookmark_name: self.bookmark_name.as_deref(),
+            seq_field_idx: self.seq_field_idx,
+        }
+    }
+}
+
+struct CaptionSyncOutcome {
+    numbering_mode: String,
+    blocks_detected: usize,
+    number_mapping: Vec<(usize, usize)>,
+    label_mapping: Vec<(String, String)>,
+    replacements: usize,
+    paragraphs_modified: usize,
+    changes: Vec<RenumberEdit>,
+    dangling_refs: Vec<DanglingRef>,
+    native_xrefs_updated: usize,
+}
+
+impl CaptionSyncOutcome {
+    fn into_figure_report(self, scope: FigureScope) -> FigureSyncReport {
+        FigureSyncReport {
+            scope,
+            numbering_mode: self.numbering_mode,
+            figures_detected: self.blocks_detected,
+            number_mapping: self.number_mapping,
+            label_mapping: self.label_mapping,
+            replacements: self.replacements,
+            paragraphs_modified: self.paragraphs_modified,
+            changes: self.changes,
+            dangling_refs: self.dangling_refs,
+            native_xrefs_updated: self.native_xrefs_updated,
+        }
+    }
+
+    fn into_table_report(self, scope: TableScope) -> TableSyncReport {
+        TableSyncReport {
+            scope,
+            numbering_mode: self.numbering_mode,
+            tables_detected: self.blocks_detected,
+            number_mapping: self.number_mapping,
+            label_mapping: self.label_mapping,
+            replacements: self.replacements,
+            paragraphs_modified: self.paragraphs_modified,
+            changes: self.changes,
+            dangling_refs: self.dangling_refs,
+            native_xrefs_updated: self.native_xrefs_updated,
+        }
+    }
+}
+
+struct CaptionReorderOutcome {
+    deleted: Vec<usize>,
+    deleted_labels: Vec<String>,
+    physical_order_before: Vec<usize>,
+    physical_labels_before: Vec<String>,
+    sync: CaptionSyncOutcome,
+}
+
+impl CaptionReorderOutcome {
+    fn into_figure_report(self, scope: FigureScope) -> FigureReorderReport {
+        FigureReorderReport {
+            scope,
+            deleted: self.deleted,
+            deleted_labels: self.deleted_labels,
+            physical_order_before: self.physical_order_before,
+            physical_labels_before: self.physical_labels_before,
+            sync: self.sync.into_figure_report(scope),
+        }
+    }
+
+    fn into_table_report(self, scope: TableScope) -> TableReorderReport {
+        TableReorderReport {
+            scope,
+            deleted: self.deleted,
+            deleted_labels: self.deleted_labels,
+            physical_order_before: self.physical_order_before,
+            physical_labels_before: self.physical_labels_before,
+            sync: self.sync.into_table_report(scope),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CaptionLinkOutcome {
+    captions_linked: usize,
+    prose_refs_linked: usize,
+    bookmarks_created: Vec<String>,
+}
+
+impl CaptionLinkOutcome {
+    fn into_figure_report(self, scope: FigureScope) -> LinkXrefReport {
+        LinkXrefReport {
+            scope,
+            captions_linked: self.captions_linked,
+            prose_refs_linked: self.prose_refs_linked,
+            bookmarks_created: self.bookmarks_created,
+        }
+    }
+
+    fn into_table_report(self, scope: TableScope) -> LinkTableXrefReport {
+        LinkTableXrefReport {
+            scope,
+            captions_linked: self.captions_linked,
+            prose_refs_linked: self.prose_refs_linked,
+            bookmarks_created: self.bookmarks_created,
+        }
+    }
+}
+
+impl CaptionDomain {
+    const fn figure(scope: FigureScope) -> Self {
+        Self {
+            target: LinkTargetKind::Figure(scope),
+            build_caption_regex: build_figure_caption_regex,
+            build_prose_regex: build_figure_prose_regex,
+            build_single_link_regex: build_figure_single_link_regex,
+        }
+    }
+
+    const fn table(scope: TableScope) -> Self {
+        Self {
+            target: LinkTargetKind::Table(scope),
+            build_caption_regex: build_table_caption_regex,
+            build_prose_regex: build_table_prose_regex,
+            build_single_link_regex: build_table_single_link_regex,
+        }
+    }
+
+    fn empty_blocks_error(self) -> ReviewError {
+        match self.target {
+            LinkTargetKind::Figure(scope) => {
+                ReviewError::Edit(format!("no {scope:?} figure blocks detected in document"))
+            }
+            LinkTargetKind::Table(scope) => {
+                ReviewError::Edit(format!("no {scope:?} table blocks detected in document"))
+            }
+        }
+    }
+
+    fn detect_blocks(
+        self,
+        doc_xml: &str,
+        index: &DocumentIndex,
+        xref_opts: &XrefOptions,
+    ) -> Result<Vec<DetectedCaptionBlock>, ReviewError> {
+        match self.target {
+            LinkTargetKind::Figure(scope) => {
+                detect_figure_blocks_with_opts(doc_xml, index, scope, xref_opts).map(|blocks| {
+                    blocks
+                        .into_iter()
+                        .map(|b| DetectedCaptionBlock {
+                            label: b.label,
+                            span: b.span,
+                            caption_para: b.caption_para,
+                            secondary_caption_para: b.secondary_caption_para,
+                            bookmark_name: b.bookmark_name,
+                            seq_field_idx: b.seq_field_idx,
+                        })
+                        .collect()
+                })
+            }
+            LinkTargetKind::Table(scope) => {
+                detect_table_blocks_with_opts(doc_xml, index, scope, xref_opts).map(|blocks| {
+                    blocks
+                        .into_iter()
+                        .map(|b| DetectedCaptionBlock {
+                            label: b.label,
+                            span: b.span,
+                            caption_para: b.caption_para,
+                            secondary_caption_para: b.secondary_caption_para,
+                            bookmark_name: b.bookmark_name,
+                            seq_field_idx: b.seq_field_idx,
+                        })
+                        .collect()
+                })
+            }
+        }
+    }
+}
+
+fn sync_caption_domain_auto_with_opts(
+    doc_xml: &str,
+    domain: CaptionDomain,
+    opts: &EditOptions,
+    xref_opts: &XrefOptions,
+) -> Result<(String, CaptionSyncOutcome), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let blocks = domain.detect_blocks(doc_xml, &index, xref_opts)?;
+    let parsed_labels: Vec<LabelKey> = blocks
+        .iter()
+        .filter_map(|b| LabelKey::parse(&b.label).ok())
+        .collect();
+    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
+    let (id_map, mapping_pairs, label_pairs) = compute_group_mapping(&parsed_labels, mode);
+
+    let (final_xml, changes, dangling_refs, paragraphs_modified, native_xrefs_updated) =
+        if blocks.is_empty() {
+            let (after_native, native_rep) = sync_native_xrefs(doc_xml)?;
+            let updated = native_rep.seq_updated + native_rep.ref_updated;
+            let working_xml = if updated > 0 {
+                after_native
+            } else {
+                doc_xml.to_string()
+            };
+            (working_xml, Vec::new(), native_rep.broken_refs, 0, updated)
+        } else {
+            let ref_re = (domain.build_prose_regex)(
+                xref_opts.custom_label.as_deref(),
+                mode == NumberingMode::Chapter,
+            )?;
+            let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+                .iter()
+                .map(DetectedCaptionBlock::as_block_ref)
+                .collect();
+            sync_fig_or_table_mentions(
+                doc_xml,
+                &index,
+                &block_refs,
+                &parsed_labels,
+                &id_map,
+                mode,
+                domain.target,
+                &ref_re,
+                opts,
+            )?
+        };
+
+    Ok((
+        final_xml,
+        CaptionSyncOutcome {
+            numbering_mode: mode.as_str().to_string(),
+            blocks_detected: blocks.len(),
+            number_mapping: mapping_pairs,
+            label_mapping: label_pairs,
+            replacements: changes.len(),
+            paragraphs_modified,
+            changes,
+            dangling_refs,
+            native_xrefs_updated,
+        },
+    ))
+}
+
+fn reorder_caption_domain_by_label(
+    doc_xml: &str,
+    domain: CaptionDomain,
+    new_order: Option<&[String]>,
+    delete_labels: &[String],
+    opts: &EditOptions,
+    xref_opts: &XrefOptions,
+) -> Result<(String, CaptionReorderOutcome), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let blocks = domain.detect_blocks(doc_xml, &index, xref_opts)?;
+    if blocks.is_empty() {
+        return Err(domain.empty_blocks_error());
+    }
+
+    let items: Vec<(LabelKey, ByteSpan)> = blocks
+        .iter()
+        .filter_map(|b| LabelKey::parse(&b.label).ok().map(|k| (k, b.span)))
+        .collect();
+    let (reordered_xml, deleted, deleted_labels, physical_order_before, physical_labels_before) =
+        apply_block_reorder_by_label(
+            doc_xml,
+            domain.target.entity_kind(),
+            &items,
+            new_order,
+            delete_labels,
+            xref_opts.chapter.as_deref(),
+        )?;
+
+    let (synced_xml, sync) =
+        sync_caption_domain_auto_with_opts(&reordered_xml, domain, opts, xref_opts)?;
+
+    Ok((
+        synced_xml,
+        CaptionReorderOutcome {
+            deleted,
+            deleted_labels,
+            physical_order_before,
+            physical_labels_before,
+            sync,
+        },
+    ))
+}
+
+fn link_caption_domain_xrefs_with_opts(
+    doc_xml: &str,
+    domain: CaptionDomain,
+    xref_opts: &XrefOptions,
+) -> Result<(String, CaptionLinkOutcome), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let blocks = domain.detect_blocks(doc_xml, &index, xref_opts)?;
+    if blocks.is_empty() {
+        return Ok((doc_xml.to_string(), CaptionLinkOutcome::default()));
+    }
+
+    let parsed_labels: Vec<LabelKey> = blocks
+        .iter()
+        .filter_map(|b| LabelKey::parse(&b.label).ok())
+        .collect();
+    let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
+
+    let cap_re = (domain.build_caption_regex)(xref_opts.custom_label.as_deref())?;
+    let prose_single_re = (domain.build_single_link_regex)(
+        xref_opts.custom_label.as_deref(),
+        mode == NumberingMode::Chapter,
+    )?;
+    let block_refs: Vec<CaptionBlockRef<'_>> = blocks
+        .iter()
+        .map(DetectedCaptionBlock::as_block_ref)
+        .collect();
+    let (updated, captions_linked, prose_refs_linked, bookmarks_created) = link_caption_xrefs_core(
+        doc_xml,
+        &index,
+        &block_refs,
+        &parsed_labels,
+        domain.target,
+        &cap_re,
+        &prose_single_re,
+    )?;
+
+    Ok((
+        updated,
+        CaptionLinkOutcome {
+            captions_linked,
+            prose_refs_linked,
+            bookmarks_created,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

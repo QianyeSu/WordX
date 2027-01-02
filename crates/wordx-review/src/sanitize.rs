@@ -951,36 +951,20 @@ pub fn find_duplicate_docpr_ids(
                 .map_err(|e| ReviewError::Xml(e.to_string()))?
             {
                 Event::Eof => break,
-                Event::Start(ref e) => {
-                    if e.name().as_ref() == "mc:Fallback" {
-                        fallback_depth += 1;
-                        continue;
-                    }
-                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == "id" {
-                                let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
-                                if !id.is_empty() {
-                                    occurrences
-                                        .entry(id)
-                                        .or_default()
-                                        .push(part_name.to_string());
-                                }
-                            }
-                        }
-                    }
+                Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                    fallback_depth += 1;
                 }
-                Event::Empty(ref e) => {
-                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == "id" {
-                                let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
-                                if !id.is_empty() {
-                                    occurrences
-                                        .entry(id)
-                                        .or_default()
-                                        .push(part_name.to_string());
-                                }
+                Event::Start(ref e) | Event::Empty(ref e)
+                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" =>
+                {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == "id" {
+                            let id = wordx_span::decode_attr_lossy(&attr).trim().to_string();
+                            if !id.is_empty() {
+                                occurrences
+                                    .entry(id)
+                                    .or_default()
+                                    .push(part_name.to_string());
                             }
                         }
                     }
@@ -993,23 +977,7 @@ pub fn find_duplicate_docpr_ids(
         }
     }
 
-    let mut dups = Vec::new();
-    for (id, occ_parts) in occurrences {
-        if occ_parts.len() > 1 {
-            let mut unique_parts = Vec::new();
-            for p in &occ_parts {
-                if !unique_parts.contains(p) {
-                    unique_parts.push(p.clone());
-                }
-            }
-            dups.push(DocPrDuplicate {
-                id,
-                count: occ_parts.len(),
-                parts: unique_parts,
-            });
-        }
-    }
-    Ok(dups)
+    Ok(collect_duplicate_docpr_ids(occurrences))
 }
 
 /// Evaluates duplicate `<wp:docPr id="..."/>` identifiers from pre-computed
@@ -1031,6 +999,10 @@ pub fn find_duplicate_docpr_ids_from_scans(
         }
     }
 
+    Ok(collect_duplicate_docpr_ids(occurrences))
+}
+
+fn collect_duplicate_docpr_ids(occurrences: BTreeMap<String, Vec<String>>) -> Vec<DocPrDuplicate> {
     let mut dups = Vec::new();
     for (id, occ_parts) in occurrences {
         if occ_parts.len() > 1 {
@@ -1047,7 +1019,7 @@ pub fn find_duplicate_docpr_ids_from_scans(
             });
         }
     }
-    Ok(dups)
+    dups
 }
 
 /// Reassigns colliding `<wp:docPr id="..."/>` identifiers sequentially across `parts` via `PatchSet`.
@@ -1678,6 +1650,92 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     (id, rel_type, target, is_external)
 }
 
+struct SecurityXmlTriggers {
+    macro_content_types: Vec<String>,
+    attached_template_rids: Vec<Option<String>>,
+    image_rel_refs: Vec<crate::validate_scan::ScannedImageRelRef>,
+}
+
+struct SecurityXmlPartView<'a> {
+    part_name: &'a str,
+    macro_content_types: &'a [String],
+    attached_template_rids: &'a [Option<String>],
+    image_rel_refs: &'a [crate::validate_scan::ScannedImageRelRef],
+}
+
+fn extract_security_xml_triggers(
+    norm_part: &str,
+    xml: &str,
+) -> Result<SecurityXmlTriggers, ReviewError> {
+    let mut macro_content_types = Vec::new();
+    let mut attached_template_rids = Vec::new();
+    let mut image_rel_refs = Vec::new();
+
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                if norm_part == "[Content_Types].xml" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "ContentType" {
+                            let ct = wordx_span::decode_attr_lossy(&attr);
+                            let lower = ct.to_ascii_lowercase();
+                            if lower.contains("vbaproject")
+                                || lower.contains("activex")
+                                || lower.contains("macroenabled")
+                            {
+                                macro_content_types.push(ct);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let lname = e.local_name();
+                if norm_part == "word/settings.xml" && lname.as_ref() == "attachedTemplate" {
+                    let r_id = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == "r:id")
+                            .then(|| wordx_span::decode_attr_lossy(&a).trim().to_string())
+                    });
+                    attached_template_rids.push(r_id);
+                } else if matches!(lname.as_ref(), "blip" | "imagedata") {
+                    let mut elem_qname_cached: Option<String> = None;
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        if !matches!(key, "r:link" | "r:embed" | "r:id" | "o:relid") {
+                            continue;
+                        }
+                        let decoded = wordx_span::decode_attr_lossy(&attr);
+                        let val = decoded.trim();
+                        if val.is_empty() {
+                            continue;
+                        }
+                        let elem_qname = elem_qname_cached
+                            .get_or_insert_with(|| e.name().as_ref().to_string())
+                            .clone();
+                        image_rel_refs.push(crate::validate_scan::ScannedImageRelRef {
+                            elem_qname,
+                            attr_key: key.to_string(),
+                            rel_id: val.to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(SecurityXmlTriggers {
+        macro_content_types,
+        attached_template_rids,
+        image_rel_refs,
+    })
+}
+
 /// Audits package parts, `[Content_Types].xml`, `word/settings.xml`, `*.rels`, and XML parts for
 /// active security threats (non-allowlisted URI schemes, UNC/scheme-relative paths, or unexpected
 /// schemes in internal relationships, `<w:attachedTemplate>`, external tracking-pixel image links,
@@ -1686,6 +1744,55 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
 pub fn audit_package_security(
     part_names: &[String],
     xml_parts: &[(&str, &str)],
+    rels_parts: &[(&str, &str)],
+) -> Result<SecurityAuditReport, ReviewError> {
+    let mut extracted: Vec<(&str, SecurityXmlTriggers)> = Vec::with_capacity(xml_parts.len());
+    for &(part_name, xml) in xml_parts {
+        let norm = normalize_archive_path(part_name);
+        let triggers = extract_security_xml_triggers(&norm, xml)?;
+        extracted.push((part_name, triggers));
+    }
+
+    let views: Vec<SecurityXmlPartView<'_>> = extracted
+        .iter()
+        .map(|(part_name, triggers)| SecurityXmlPartView {
+            part_name,
+            macro_content_types: &triggers.macro_content_types,
+            attached_template_rids: &triggers.attached_template_rids,
+            image_rel_refs: &triggers.image_rel_refs,
+        })
+        .collect();
+
+    audit_package_security_with_views(part_names, &views, rels_parts)
+}
+
+/// Audits package parts, `.rels` declarations, and pre-computed
+/// [`crate::validate_scan::PartValidationScan`] results for security hazards without re-parsing
+/// XML parts.
+pub fn audit_package_security_from_scans(
+    part_names: &[String],
+    scanned_xml_parts: &[(&str, &crate::validate_scan::PartValidationScan)],
+    rels_parts: &[(&str, &str)],
+) -> Result<SecurityAuditReport, ReviewError> {
+    let mut views: Vec<SecurityXmlPartView<'_>> = Vec::with_capacity(scanned_xml_parts.len());
+    for &(part_name, scan) in scanned_xml_parts {
+        if let Some(ref err) = scan.quick_xml_error {
+            return Err(ReviewError::Xml(err.clone()));
+        }
+        views.push(SecurityXmlPartView {
+            part_name,
+            macro_content_types: &scan.macro_content_types,
+            attached_template_rids: &scan.attached_template_rids,
+            image_rel_refs: &scan.image_rel_refs,
+        });
+    }
+
+    audit_package_security_with_views(part_names, &views, rels_parts)
+}
+
+fn audit_package_security_with_views(
+    part_names: &[String],
+    xml_views: &[SecurityXmlPartView<'_>],
     rels_parts: &[(&str, &str)],
 ) -> Result<SecurityAuditReport, ReviewError> {
     let mut findings: Vec<SecurityFinding> = Vec::new();
@@ -1826,291 +1933,10 @@ pub fn audit_package_security(
     }
 
     let mut saw_settings_template_rids: BTreeSet<String> = BTreeSet::new();
-    for &(part_name, xml) in xml_parts {
-        let norm = normalize_archive_path(part_name);
-        let mut reader = Reader::from_str(xml);
-        loop {
-            match reader
-                .read_event()
-                .map_err(|e| ReviewError::Xml(e.to_string()))?
-            {
-                Event::Eof => break,
-                Event::Start(ref e) | Event::Empty(ref e) => {
-                    let lname = e.local_name();
-                    if norm == "[Content_Types].xml" {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == "ContentType" {
-                                let ct = wordx_span::decode_attr_lossy(&attr);
-                                let lower = ct.to_ascii_lowercase();
-                                if lower.contains("vbaproject")
-                                    || lower.contains("activex")
-                                    || lower.contains("macroenabled")
-                                {
-                                    findings.push(SecurityFinding {
-                                        kind: SecurityThreatKind::MacroOrActiveX,
-                                        part: norm.clone(),
-                                        rel_id: None,
-                                        target: Some(ct),
-                                        detail: "macro-enabled or ActiveX ContentType declared"
-                                            .to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    } else if norm == "word/settings.xml" && lname.as_ref() == "attachedTemplate" {
-                        let r_id = e.attributes().flatten().find_map(|a| {
-                            (a.key.as_ref() == "r:id")
-                                .then(|| wordx_span::decode_attr_lossy(&a).trim().to_string())
-                        });
-                        if let Some(ref id) = r_id {
-                            saw_settings_template_rids.insert(id.clone());
-                        }
-                        let target = r_id.as_ref().and_then(|id| settings_rels.get(id).cloned());
-                        findings.push(SecurityFinding {
-                            kind: SecurityThreatKind::ExternalTemplate,
-                            part: norm.clone(),
-                            rel_id: r_id,
-                            target,
-                            detail: "<w:attachedTemplate> declared in word/settings.xml"
-                                .to_string(),
-                        });
-                    } else if matches!(lname.as_ref(), "blip" | "imagedata") {
-                        let ext_rels = external_rel_by_owner.get(&norm);
-                        for attr in e.attributes().flatten() {
-                            let key = attr.key.as_ref();
-                            let is_rlink = key == "r:link";
-                            if !is_rlink && !matches!(key, "r:embed" | "r:id" | "o:relid") {
-                                continue;
-                            }
-                            let decoded = wordx_span::decode_attr_lossy(&attr);
-                            let val = decoded.trim();
-                            if val.is_empty() {
-                                continue;
-                            }
-                            let is_ext_img = ext_rels.is_some_and(|m| m.contains_key(val));
-                            if (is_rlink || is_ext_img)
-                                && !flagged_tracking_rels
-                                    .iter()
-                                    .any(|(p, r)| p == &norm && r == val)
-                            {
-                                let val_owned = val.to_string();
-                                flagged_tracking_rels.insert((norm.clone(), val_owned.clone()));
-                                let target = ext_rels
-                                    .and_then(|m| m.get(val_owned.as_str()))
-                                    .map(|(_, tgt)| tgt.clone());
-                                findings.push(SecurityFinding {
-                                    kind: SecurityThreatKind::ExternalTrackingLink,
-                                    part: norm.clone(),
-                                    rel_id: Some(val_owned),
-                                    target,
-                                    detail: format!(
-                                        "external image/tracking-pixel attribute '{key}' in <{}>",
-                                        e.name().as_ref()
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for (rid, tgt) in &settings_rels {
-        if !saw_settings_template_rids.contains(rid) {
-            findings.push(SecurityFinding {
-                kind: SecurityThreatKind::ExternalTemplate,
-                part: "word/_rels/settings.xml.rels".to_string(),
-                rel_id: Some(rid.clone()),
-                target: Some(tgt.clone()),
-                detail: format!("attachedTemplate relationship '{rid}'"),
-            });
-        }
-    }
-
-    let mut dangerous_rel_uris = 0usize;
-    let mut external_templates = 0usize;
-    let mut external_tracking_links = 0usize;
-    let mut macro_or_activex_parts = 0usize;
-    let mut ole_embeddings = 0usize;
-    for f in &findings {
-        match f.kind {
-            SecurityThreatKind::DangerousRelUri => dangerous_rel_uris += 1,
-            SecurityThreatKind::ExternalTemplate => external_templates += 1,
-            SecurityThreatKind::ExternalTrackingLink => external_tracking_links += 1,
-            SecurityThreatKind::MacroOrActiveX => macro_or_activex_parts += 1,
-            SecurityThreatKind::OleEmbedding => ole_embeddings += 1,
-        }
-    }
-
-    let is_clean = dangerous_rel_uris == 0
-        && external_templates == 0
-        && external_tracking_links == 0
-        && macro_or_activex_parts == 0;
-
-    Ok(SecurityAuditReport {
-        is_clean,
-        dangerous_rel_uris,
-        external_templates,
-        external_tracking_links,
-        macro_or_activex_parts,
-        ole_embeddings,
-        findings,
-    })
-}
-
-/// Audits package parts, `.rels` declarations, and pre-computed
-/// [`crate::validate_scan::PartValidationScan`] results for security hazards without re-parsing
-/// XML parts.
-pub fn audit_package_security_from_scans(
-    part_names: &[String],
-    scanned_xml_parts: &[(&str, &crate::validate_scan::PartValidationScan)],
-    rels_parts: &[(&str, &str)],
-) -> Result<SecurityAuditReport, ReviewError> {
-    let mut findings = Vec::new();
-
-    for name in part_names {
-        let norm = normalize_archive_path(name);
-        if is_macro_or_activex_part(&norm) {
-            findings.push(SecurityFinding {
-                kind: SecurityThreatKind::MacroOrActiveX,
-                part: norm.clone(),
-                rel_id: None,
-                target: None,
-                detail: format!("macro/ActiveX binary part '{norm}' present in package"),
-            });
-        } else if is_ole_embedding_part(&norm) {
-            findings.push(SecurityFinding {
-                kind: SecurityThreatKind::OleEmbedding,
-                part: norm.clone(),
-                rel_id: None,
-                target: None,
-                detail: format!("embedded OLE object part '{norm}' present in package"),
-            });
-        }
-    }
-
-    let mut external_rel_by_owner: BTreeMap<String, BTreeMap<String, (String, String)>> =
-        BTreeMap::new();
-    let mut settings_rels: BTreeMap<String, String> = BTreeMap::new();
-    let mut flagged_tracking_rels: BTreeSet<(String, String)> = BTreeSet::new();
-
-    for &(rels_path, rels_xml) in rels_parts {
-        let owner_part = source_part_for_rels(rels_path).unwrap_or_default();
-        let mut reader = Reader::from_str(rels_xml);
-        loop {
-            match reader
-                .read_event()
-                .map_err(|e| ReviewError::Xml(e.to_string()))?
-            {
-                Event::Eof => break,
-                Event::Start(ref e) | Event::Empty(ref e)
-                    if e.local_name().as_ref() == "Relationship" =>
-                {
-                    let (id, rel_type, target, is_external) = extract_rel_attrs(e);
-                    let rel = ParsedRel {
-                        id: &id,
-                        rel_type: &rel_type,
-                        target: &target,
-                        is_external,
-                    };
-
-                    if rels_path == "word/_rels/settings.xml.rels"
-                        && is_attached_template_rel_type(rel.rel_type)
-                    {
-                        settings_rels.insert(rel.id.to_string(), rel.target.to_string());
-                    }
-
-                    if let Some(scheme) =
-                        classify_dangerous_rel_uri_for_mode(rel.target, rel.is_external)
-                    {
-                        findings.push(SecurityFinding {
-                            kind: SecurityThreatKind::DangerousRelUri,
-                            part: rels_path.to_string(),
-                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
-                            target: Some(rel.target.to_string()),
-                            detail: format!(
-                                "dangerous URI scheme/path ({scheme}) in relationship '{}'",
-                                rel.id
-                            ),
-                        });
-                    }
-
-                    if is_attached_template_rel_type(rel.rel_type)
-                        && rels_path != "word/_rels/settings.xml.rels"
-                    {
-                        findings.push(SecurityFinding {
-                            kind: SecurityThreatKind::ExternalTemplate,
-                            part: rels_path.to_string(),
-                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
-                            target: Some(rel.target.to_string()),
-                            detail: format!("attachedTemplate relationship '{}'", rel.id),
-                        });
-                    }
-
-                    let resolved_target =
-                        (!rel.is_external).then(|| resolve_rel_target(&owner_part, rel.target));
-                    let points_to_macro = resolved_target
-                        .as_deref()
-                        .is_some_and(is_macro_or_activex_part);
-                    if is_macro_rel_type(rel.rel_type) || points_to_macro {
-                        findings.push(SecurityFinding {
-                            kind: SecurityThreatKind::MacroOrActiveX,
-                            part: rels_path.to_string(),
-                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
-                            target: Some(rel.target.to_string()),
-                            detail: format!("macro/ActiveX relationship '{}'", rel.id),
-                        });
-                    } else if is_ole_object_rel_type(rel.rel_type)
-                        && resolved_target
-                            .as_deref()
-                            .is_some_and(is_ole_embedding_part)
-                    {
-                        findings.push(SecurityFinding {
-                            kind: SecurityThreatKind::OleEmbedding,
-                            part: rels_path.to_string(),
-                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
-                            target: Some(rel.target.to_string()),
-                            detail: format!("embedded OLE object relationship '{}'", rel.id),
-                        });
-                    }
-
-                    if rel.is_external {
-                        external_rel_by_owner
-                            .entry(owner_part.clone())
-                            .or_default()
-                            .insert(
-                                rel.id.to_string(),
-                                (rel.rel_type.to_string(), rel.target.to_string()),
-                            );
-                        if is_image_rel_type(rel.rel_type) {
-                            flagged_tracking_rels.insert((owner_part.clone(), rel.id.to_string()));
-                            findings.push(SecurityFinding {
-                                kind: SecurityThreatKind::ExternalTrackingLink,
-                                part: rels_path.to_string(),
-                                rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
-                                target: Some(rel.target.to_string()),
-                                detail: format!(
-                                    "external image relationship '{}' (potential tracking pixel)",
-                                    rel.id
-                                ),
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut saw_settings_template_rids: BTreeSet<String> = BTreeSet::new();
-    for &(part_name, scan) in scanned_xml_parts {
-        if let Some(ref err) = scan.quick_xml_error {
-            return Err(ReviewError::Xml(err.clone()));
-        }
-        let norm = normalize_archive_path(part_name);
+    for view in xml_views {
+        let norm = normalize_archive_path(view.part_name);
         if norm == "[Content_Types].xml" {
-            for ct in &scan.macro_content_types {
+            for ct in view.macro_content_types {
                 findings.push(SecurityFinding {
                     kind: SecurityThreatKind::MacroOrActiveX,
                     part: norm.clone(),
@@ -2119,8 +1945,11 @@ pub fn audit_package_security_from_scans(
                     detail: "macro-enabled or ActiveX ContentType declared".to_string(),
                 });
             }
-        } else if norm == "word/settings.xml" {
-            for r_id in &scan.attached_template_rids {
+            continue;
+        }
+
+        if norm == "word/settings.xml" {
+            for r_id in view.attached_template_rids {
                 if let Some(id) = r_id {
                     saw_settings_template_rids.insert(id.clone());
                 }
@@ -2133,9 +1962,11 @@ pub fn audit_package_security_from_scans(
                     detail: "<w:attachedTemplate> declared in word/settings.xml".to_string(),
                 });
             }
-        } else if !scan.image_rel_refs.is_empty() {
+        }
+
+        if !view.image_rel_refs.is_empty() {
             let ext_rels = external_rel_by_owner.get(&norm);
-            for img_ref in &scan.image_rel_refs {
+            for img_ref in view.image_rel_refs {
                 let is_rlink = img_ref.attr_key == "r:link";
                 let is_ext_img = ext_rels.is_some_and(|m| m.contains_key(&img_ref.rel_id));
                 if (is_rlink || is_ext_img)
