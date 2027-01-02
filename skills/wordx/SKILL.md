@@ -63,7 +63,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, 
 - `wordx_list`: Inspect (`ls`), add, or restart numbered and bulleted lists (`word/numbering.xml`).
 - `wordx_sdt`: List, inspect (`get`), or update Structured Document Tags (`<w:sdt>`).
 - `wordx_bookmark`: List, add, or delete `<w:bookmarkStart>`/`<w:bookmarkEnd>` anchors.
-- `wordx_meta`: Read/update `docProps` metadata (`get`/`set`), import styles/theme (`style_import`), inspect/set/clear document editing protection (`protect_get`/`protect_set`/`protect_clear`), or roll back from session backup (`restore_backup`).
+- `wordx_meta`: Manage `docProps` (`get`/`set`), `style_import`, editing protection (`protect_get`/`protect_set`/`protect_clear`), or backup rollback (`restore_backup`).
 - `wordx_chart`: List, inspect, or update DrawingML chart data and embedded `.xlsx` sheets.
 
 ### `cite` (9 tools)
