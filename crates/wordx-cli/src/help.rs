@@ -52,6 +52,7 @@ pub(crate) const HELP_GROUPS: &[HelpGroup] = &[
             "check-dir",
             "sanitize",
             "meta",
+            "protect",
             "export",
         ],
     },

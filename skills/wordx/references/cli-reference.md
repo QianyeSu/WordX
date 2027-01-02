@@ -79,5 +79,7 @@ Detailed CLI flags, locators, and formatting options moved out of `SKILL.md` for
   - `wordx export pdf paper.docx -o paper.pdf`
   - `wordx export pages paper.docx --out-dir ./pages --dpi 150`
   - `wordx export md paper.docx [--section "Methods"] [--include-comments] [--extract-media ./media] -o paper.md` (`wordx_export` streams media to disk).
+- **Document Protection**:
+  - `wordx protect get|set|clear paper.docx [--mode read-only|comments|tracked-changes|forms] [--password ...] [--current-password ...] [--formatting] [--force] [-o <OUT>] [--dry-run] [--if-match <SHA256>] [--word-sync] [--json]` (`wordx_meta` actions `protect_get`, `protect_set`, `protect_clear`).
 - **MCP `--read-only` Rules**:
-  - Permits `wordx_sanitize { inspect_only: true }`, `wordx_xref_sync { action: "list" }`, `wordx_meta { action: "get" }`, and `wordx_meta { action: "restore_backup", dry_run: true }` while blocking mutating calls.
+  - Permits `wordx_sanitize { inspect_only: true }`, `wordx_xref_sync { action: "list" }`, `wordx_meta { action: "get" | "protect_get" }`, and `wordx_meta { action: "restore_backup", dry_run: true }` while blocking mutating calls.

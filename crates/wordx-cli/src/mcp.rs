@@ -113,6 +113,7 @@ use crate::format_cmds::{
     parse_twips_or_length,
 };
 use crate::output::WriteHashes;
+use crate::protect_cmds::{apply_protect_clear_pkg, apply_protect_get, apply_protect_set_pkg};
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
     apply_review_accept_with_part, apply_review_export_clean,
@@ -1127,7 +1128,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
                     || opt_bool(args, "dry_run", false))
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
-        "wordx_meta" => opt_str(args, "action") == Some("get"),
+        "wordx_meta" => matches!(opt_str(args, "action"), Some("get" | "protect_get")),
         "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
             (opt_str(args, "action") == Some("sync_frontmatter")
@@ -1865,7 +1866,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => {
-            !(opt_str(args, "action") == Some("get")
+            !(matches!(opt_str(args, "action"), Some("get" | "protect_get"))
                 || (opt_str(args, "action") == Some("restore_backup")
                     && opt_bool(args, "dry_run", false)))
         }
@@ -9359,6 +9360,74 @@ fn dispatch_tool_with_opts(
                     )?;
                     ctx.commit_report(rep, false, write_hashes)
                 }
+                "protect_get" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let info = apply_protect_get(&cached.pkg);
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "protect_set" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let mode = req_str(args, "mode")?;
+                    let password = opt_str(args, "password");
+                    let current_password = opt_str(args, "current_password");
+                    let formatting = opt_bool(args, "formatting", false);
+                    let force = opt_bool(args, "force", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_set_pkg(
+                        &mut ctx.pkg,
+                        mode,
+                        password,
+                        current_password,
+                        formatting,
+                        force,
+                    )?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "protected": res.protected,
+                            "mode": res.mode,
+                            "enforced": res.enforced,
+                            "formatting": res.formatting,
+                            "password_protected": res.password_protected,
+                            "track_revisions_enabled": res.track_revisions_enabled,
+                            "settings_part_created": res.settings_part_created,
+                            "current_password_verified": res.current_password_verified,
+                            "force_bypassed": res.force_bypassed
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
+                "protect_clear" => {
+                    let input = sandbox.check_read_path(raw_file)?;
+                    let password = opt_str(args, "password");
+                    let force = opt_bool(args, "force", false);
+                    let mut ctx = McpMutationCtx::open_checked(
+                        input,
+                        args,
+                        sandbox,
+                        cfg,
+                        DryRunPathPolicy::RequireWrite,
+                    )?;
+                    let res = apply_protect_clear_pkg(&mut ctx.pkg, password, force)?;
+                    ctx.commit_with_fields(
+                        json!({
+                            "cleared": res.cleared,
+                            "was_protected": res.was_protected,
+                            "previous_mode": res.previous_mode,
+                            "password_verified": res.password_verified,
+                            "force_bypassed": res.force_bypassed
+                        }),
+                        false,
+                        write_hashes,
+                    )
+                }
                 "restore_backup" => {
                     if opt_str(args, "output").is_some_and(|s| !s.is_empty()) {
                         return Err(
@@ -9389,7 +9458,7 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
-                    "unknown wordx_meta action '{other}' (expected get|set|style_import|restore_backup)"
+                    "unknown wordx_meta action '{other}' (expected get|set|style_import|protect_get|protect_set|protect_clear|restore_backup)"
                 )),
             }
         }
@@ -10803,10 +10872,10 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_meta",
-            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), import styles/theme from a reference .docx, or restore from the rolling session backup (*.backup_session.docx) via action='restore_backup'.",
+            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), import styles/theme from a reference .docx, inspect/set/clear Word document editing protection (<w:documentProtection>), or restore from the rolling session backup (*.backup_session.docx) via action='restore_backup'.",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["get", "set", "style_import", "restore_backup"] },
+                "action": { "type": "string", "enum": ["get", "set", "style_import", "protect_get", "protect_set", "protect_clear", "restore_backup"] },
                 "title": { "type": "string" },
                 "creator": { "type": "string" },
                 "subject": { "type": "string" },
@@ -10821,6 +10890,11 @@ fn build_tool_definitions() -> Vec<Value> {
                 "styles": { "type": "array", "items": { "type": "string" } },
                 "include_theme": { "type": "boolean" },
                 "overwrite": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["read-only", "comments", "tracked-changes", "forms"], "description": "Protection mode for action='protect_set'" },
+                "password": { "type": "string", "description": "Optional password for action='protect_set' or verification password for action='protect_clear' (never echoed)" },
+                "current_password": { "type": "string", "description": "Current protection password required when overwriting an existing password-protected document in action='protect_set' (never echoed)" },
+                "formatting": { "type": "boolean", "description": "Enforce formatting restrictions (w:formatting='1') for action='protect_set'" },
+                "force": { "type": "boolean", "description": "Bypass password verification when overwriting or clearing a password-protected document (action='protect_set' or 'protect_clear')" },
                 "output": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
@@ -26617,5 +26691,260 @@ mod tests {
 
         // id 5: from_md + inline md remains mutually exclusive
         assert_eq!(resps[4]["result"]["isError"], true, "{}", resps[4]);
+    }
+
+    #[test]
+    fn mcp_wordx_meta_protect_supports_modes_passwords_overwrite_guard_force_and_read_only() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_protect");
+        let dir = _dir_guard.path().to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("manuscript.docx");
+        wordx_pkg::create_new_docx(&doc_path, &wordx_pkg::NewDocOptions::default()).unwrap();
+        let doc_s = doc_path.display().to_string();
+        let secret = "TopSecret-Review-99!";
+        let new_secret = "RotatedSecret-88!";
+        let wrong_secret = "WrongSecret-00!";
+
+        // 1. Stays within the 50-tool MCP ceiling on `wordx_meta`
+        assert_eq!(tool_definitions().len(), 50);
+        assert_eq!(tool_group("wordx_meta"), "core");
+
+        let cfg = WordxConfig::default();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+
+        // 2. protect_get -> unprotected; protect_set tracked-changes with password & formatting;
+        //    protect_get -> protected; protect_set overwrite without current_password -> error;
+        //    protect_set overwrite with wrong current_password -> error (never echoed);
+        //    protect_set overwrite with matching current_password -> ok;
+        //    protect_clear without password -> error; protect_clear with wrong password -> error;
+        //    protect_clear with matching rotated password -> ok;
+        //    protect_set read-only with password -> protect_clear with force=true -> ok.
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "tracked-changes",
+                        "password": secret,
+                        "formatting": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": { "file": &doc_s, "action": "protect_set", "mode": "comments" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "comments",
+                        "current_password": wrong_secret
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "comments",
+                        "current_password": secret,
+                        "password": new_secret
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "password": wrong_secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "password": new_secret } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": { "file": &doc_s, "action": "protect_set", "mode": "read-only", "password": secret }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear", "force": true } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            !out_str.contains(secret),
+            "raw password leaked in MCP output"
+        );
+        assert!(
+            !out_str.contains(new_secret),
+            "rotated password leaked in MCP output"
+        );
+        assert!(
+            !out_str.contains(wrong_secret),
+            "wrong password leaked in MCP output"
+        );
+        let resps: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 11);
+
+        let payload = |resp: &Value| -> Value {
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let r1 = payload(&resps[0]);
+        assert_eq!(r1["protected"], false);
+        assert_eq!(r1["mode"], "none");
+
+        let r2 = payload(&resps[1]);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert_eq!(r2["protected"], true);
+        assert_eq!(r2["mode"], "trackedChanges");
+        assert_eq!(r2["formatting"], true);
+        assert_eq!(r2["password_protected"], true);
+        assert_eq!(r2["track_revisions_enabled"], true);
+
+        let r3 = payload(&resps[2]);
+        assert_eq!(r3["protected"], true);
+        assert_eq!(r3["mode"], "trackedChanges");
+        assert_eq!(r3["enforced"], true);
+        assert_eq!(r3["formatting"], true);
+        assert_eq!(r3["password_protected"], true);
+
+        // Overwrite without current_password or with wrong current_password is blocked
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[4]["result"]["isError"], true);
+
+        // Overwrite with matching current_password succeeds
+        let r6 = payload(&resps[5]);
+        assert_eq!(resps[5]["result"]["isError"], false);
+        assert_eq!(r6["mode"], "comments");
+        assert_eq!(r6["current_password_verified"], true);
+        assert_eq!(r6["force_bypassed"], false);
+
+        assert_eq!(resps[6]["result"]["isError"], true);
+        assert_eq!(resps[7]["result"]["isError"], true);
+
+        let r9 = payload(&resps[8]);
+        assert_eq!(resps[8]["result"]["isError"], false);
+        assert_eq!(r9["cleared"], true);
+        assert_eq!(r9["password_verified"], true);
+        assert_eq!(r9["force_bypassed"], false);
+
+        assert_eq!(resps[9]["result"]["isError"], false);
+        let r11 = payload(&resps[10]);
+        assert_eq!(resps[10]["result"]["isError"], false);
+        assert_eq!(r11["cleared"], true);
+        assert_eq!(r11["password_verified"], false);
+        assert_eq!(r11["force_bypassed"], true);
+
+        // 3. --read-only allows action="protect_get" and blocks action="protect_set" and "protect_clear"
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_set", "mode": "read-only" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_clear" } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps[0]["result"]["isError"], false);
+        assert_eq!(ro_resps[1]["result"]["isError"], true);
+        assert_eq!(ro_resps[2]["result"]["isError"], true);
+
+        // 4. --no-overwrite blocks in-place protect_set, while dry_run behaves consistently
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let guard_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "protect_set", "mode": "comments" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": {
+                    "name": "wordx_meta",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "protect_set",
+                        "mode": "forms",
+                        "output": dir.join("protected.docx").display().to_string(),
+                        "dry_run": true
+                    }
+                }
+            }),
+        );
+        let mut guard_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(guard_reqs.as_bytes()),
+            &mut guard_out,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let guard_resps: Vec<Value> = String::from_utf8(guard_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(guard_resps[0]["result"]["isError"], true);
+        assert_eq!(guard_resps[1]["result"]["isError"], false);
+        assert_eq!(payload(&guard_resps[1])["dry_run"], true);
+        assert!(!dir.join("protected.docx").exists());
     }
 }

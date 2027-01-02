@@ -9,6 +9,7 @@ mod format_cmds;
 mod help;
 mod mcp;
 mod output;
+mod protect_cmds;
 mod review_cmds;
 mod setup_cmds;
 mod table_cmds;
@@ -72,6 +73,7 @@ use format_cmds::{
     cmd_format_text_with_scope_and_track, cmd_format_toc_styles, cmd_format_toc_with_opts,
     cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
+use protect_cmds::{cmd_protect_clear, cmd_protect_get, cmd_protect_set};
 use review_cmds::{
     cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept,
     cmd_review_accept_with_part, cmd_review_export_clean, cmd_review_list_with_scope,
@@ -1166,6 +1168,13 @@ enum Commands {
     Meta {
         #[command(subcommand)]
         action: MetaCmd,
+    },
+    /// Inspect, set, or clear document editing protection
+    ///
+    /// Inspect, set, or clear Word document editing protection (`<w:documentProtection>` in `word/settings.xml`).
+    Protect {
+        #[command(subcommand)]
+        action: ProtectCmd,
     },
     /// Import style definitions and theme from a reference .docx
     Style {
@@ -4950,6 +4959,50 @@ enum MetaCmd {
 }
 
 #[derive(Subcommand)]
+enum ProtectCmd {
+    /// Inspect current document editing protection (<w:documentProtection>) in word/settings.xml
+    Get {
+        /// Path to `.docx` file
+        file: PathBuf,
+    },
+    /// Set or update document editing protection (<w:documentProtection>)
+    Set {
+        /// Path to `.docx` file
+        file: PathBuf,
+        /// Protection mode (`read-only`, `comments`, `tracked-changes`, `forms`)
+        #[arg(long)]
+        mode: String,
+        /// Optional password to lock protection (OOXML SHA-512 agile hash; never echoed)
+        #[arg(long)]
+        password: Option<String>,
+        /// Current protection password required when overwriting an existing password-protected document (never echoed)
+        #[arg(long)]
+        current_password: Option<String>,
+        /// Also enforce formatting restrictions (`w:formatting="1"`)
+        #[arg(long)]
+        formatting: bool,
+        /// Bypass current-password verification when overwriting an existing password-protected document
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        commit: CommitArgs,
+    },
+    /// Clear document editing protection (<w:documentProtection>)
+    Clear {
+        /// Path to `.docx` file
+        file: PathBuf,
+        /// Password required to clear a password-protected document (never echoed)
+        #[arg(long)]
+        password: Option<String>,
+        /// Bypass password verification and forcibly remove <w:documentProtection>
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        commit: CommitArgs,
+    },
+}
+
+#[derive(Subcommand)]
 enum StyleCmd {
     /// Import styles and optional theme from a reference `.docx`
     ///
@@ -8007,6 +8060,41 @@ fn run_main() -> u8 {
                 values.as_deref(),
                 categories.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Protect { action } => match action {
+            ProtectCmd::Get { file } => cmd_protect_get(&file, json),
+            ProtectCmd::Set {
+                file,
+                mode,
+                password,
+                current_password,
+                formatting,
+                force,
+                commit,
+            } => cmd_protect_set(
+                &file,
+                commit.output.as_deref(),
+                &mode,
+                password.as_deref(),
+                current_password.as_deref(),
+                formatting,
+                force,
+                make_commit(commit.dry_run, commit.word_sync, &cfg, commit.if_match),
+                json,
+            ),
+            ProtectCmd::Clear {
+                file,
+                password,
+                force,
+                commit,
+            } => cmd_protect_clear(
+                &file,
+                commit.output.as_deref(),
+                password.as_deref(),
+                force,
+                make_commit(commit.dry_run, commit.word_sync, &cfg, commit.if_match),
                 json,
             ),
         },
