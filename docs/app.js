@@ -486,7 +486,8 @@
       lang: 'cli',
       code: [
         '# Structural OOXML invariants, ZIP case-collision, media magic & OLE2 EncryptedPackage check',
-        'wordx validate paper.docx --profile nature --json',
+        'wordx validate paper.docx --json',
+        'wordx lint paper.docx --profile nature --json',
         '',
         '# Word-level redline diff & clean --word-sync (skips Save() on unmodified docs)',
         'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"',
