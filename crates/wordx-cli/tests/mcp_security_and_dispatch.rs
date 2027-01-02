@@ -1155,3 +1155,132 @@ fn mcp_style_slugs_do_not_probe_cwd_files_outside_allow_dir() {
         );
     }
 }
+
+#[test]
+fn mcp_sync_slug_expands_home_redacted_installed_path_and_checks_sandbox_first() {
+    let dir = TempDirGuard::create_unique("wordx_mcp_sync_tilde_expand");
+    let sandbox_dir = dir.join("sandbox");
+    let styles_dir = sandbox_dir.join("styles");
+    fs::create_dir_all(&styles_dir).unwrap();
+
+    let sample_docx = sandbox_dir.join("sample.docx");
+    let bin = env!("CARGO_BIN_EXE_wordx");
+    let new_out = Command::new(bin)
+        .args([
+            "new",
+            sample_docx.to_str().unwrap(),
+            "--title",
+            "Sample",
+            "--author",
+            "Author",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "wordx new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    let csl_xml = concat!(
+        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+        r#"<info><title>Home Redacted Style</title><id>http://www.zotero.org/styles/home-redacted</id><category citation-format="numeric"/></info>"#,
+        r#"<citation><layout prefix="[" suffix="]"><text variable="citation-number"/></layout></citation>"#,
+        r#"</style>"#,
+    );
+    fs::write(styles_dir.join("home-redacted.csl"), csl_xml).unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_csl = outside_dir.join("escaped-style.csl");
+        fs::write(
+            &outside_csl,
+            csl_xml.replace("home-redacted", "escaped-style"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_csl, styles_dir.join("escaped-style.csl")).unwrap();
+    }
+
+    let sandbox_s = sandbox_dir.display().to_string();
+    let styles_s = styles_dir.display().to_string();
+    let sample_s = sample_docx.display().to_string();
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut requests = vec![json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "wordx_cite_sync_preview",
+            "arguments": {
+                "action": "sync",
+                "file": &sample_s,
+                "csl": "home-redacted",
+                "styles_dir": &styles_s,
+                "dry_run": true
+            }
+        }
+    })];
+    #[cfg(unix)]
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "wordx_cite_sync_preview",
+            "arguments": {
+                "action": "sync",
+                "file": &sample_s,
+                "csl": "escaped-style",
+                "styles_dir": &styles_s,
+                "dry_run": true
+            }
+        }
+    }));
+
+    // Point HOME and USERPROFILE at sandbox_dir so parse_csl_style_header_from_reader
+    // stores a home-redacted `~/styles/home-redacted.csl` installed_path on all platforms.
+    let mut cmd = Command::new(bin);
+    cmd.arg("mcp")
+        .args(["--allow-dir", &sandbox_s])
+        .env("HOME", &sandbox_dir)
+        .env("USERPROFILE", &sandbox_dir)
+        .env_remove("WORDX_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp exited with error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resps: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+
+    assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+    let payload = parse_tool_payload(&resps[0]);
+    assert_eq!(payload["report"]["engine"], "csl-1.0.2");
+
+    #[cfg(unix)]
+    {
+        assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+        let err_text = resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            err_text.contains("access denied") || err_text.contains("outside allowed MCP sandbox"),
+            "expected sandbox access denied for symlinked style outside allow-dir, got: {err_text}"
+        );
+    }
+}

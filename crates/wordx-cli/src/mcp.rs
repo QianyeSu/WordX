@@ -8650,17 +8650,21 @@ fn dispatch_tool_with_opts(
                                 Some(&effective_styles_dir),
                             )
                             .map_err(|e| e.to_string())?;
-                            let inst_path = resolved
+                            let inst_raw = resolved
                                 .installed_path
                                 .as_deref()
-                                .map(PathBuf::from)
-                                .filter(|p| p.is_file())
                                 .ok_or_else(|| {
                                     format!(
                                         "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
                                     )
                                 })?;
-                            let checked_inst = sandbox.check_read_path(&inst_path)?;
+                            let expanded_inst = wordx_cite::expand_tilde(Path::new(inst_raw));
+                            let checked_inst = sandbox.check_read_path(&expanded_inst)?;
+                            if !checked_inst.is_file() {
+                                return Err(format!(
+                                    "CSL style '{slug_or_uri}' has no local .csl file installed (pass a path to a .csl file or install it into --styles-dir)"
+                                ));
+                            }
                             let compiled = wordx_cite::CompiledCslStyle::from_file_sandboxed(
                                 &checked_inst,
                                 Some(&effective_styles_dir),
