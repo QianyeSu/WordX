@@ -6775,23 +6775,33 @@ mod tests {
             apply_export_md(&docx_path, Some(&md_path), Some(&media_dir), "final", false).unwrap();
 
         let reopened = DocxPackage::open(&docx_path).unwrap();
-        let expected = wordx_review::export_markdown(
+        let mut expected_media: std::collections::BTreeMap<String, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let expected = wordx_review::export_markdown_with_ext_opts(
             &PkgStore(&reopened),
-            &ExportMarkdownOptions {
-                view: MarkdownView::Final,
-                frontmatter: false,
-                extract_media_prefix: Some("media".to_string()),
+            &wordx_review::ExportMarkdownExtOptions {
+                base: ExportMarkdownOptions {
+                    view: MarkdownView::Final,
+                    frontmatter: false,
+                    extract_media_prefix: Some("media".to_string()),
+                },
+                include_comments: false,
+                para_range: None,
+            },
+            &mut |rel_path, bytes| {
+                expected_media.insert(rel_path.to_string(), bytes.to_vec());
+                Ok(())
             },
         )
         .unwrap();
 
-        assert_eq!(rep.media_files_written, expected.media_extracted.len());
+        assert_eq!(rep.media_files_written, expected_media.len());
         assert_eq!(rep.media_files_written, 2);
         assert_eq!(md_text, expected.markdown);
         assert_eq!(fs::read_to_string(&md_path).unwrap(), expected.markdown);
-        for item in &expected.media_extracted {
-            let fname = item.rel_path.rsplit('/').next().unwrap();
-            assert_eq!(fs::read(media_dir.join(fname)).unwrap(), item.bytes);
+        for (rel_path, bytes) in &expected_media {
+            let fname = rel_path.rsplit('/').next().unwrap();
+            assert_eq!(fs::read(media_dir.join(fname)).unwrap(), *bytes);
         }
         assert!(!media_dir.join("unused.png").exists());
     }
