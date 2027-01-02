@@ -2474,7 +2474,7 @@ fn sanitize_slug(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bookmarks::validate_bookmarks;
+    use crate::validate_scan::PartValidationScan;
 
     #[derive(Clone, Default)]
     struct MemPkg {
@@ -2625,7 +2625,11 @@ mod tests {
             .unwrap();
         assert!(d0.contains(r#"mc:Ignorable="w14""#));
         assert!(d0.contains(r#"w:w="11906""#));
-        assert!(validate_bookmarks(&d0).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &d0)
+                .bookmark_issues
+                .is_empty()
+        );
         let fn0 = outs[0]
             .package
             .read_part_string("word/footnotes.xml")
@@ -2644,7 +2648,11 @@ mod tests {
             .package
             .read_part_string("word/document.xml")
             .unwrap();
-        assert!(validate_bookmarks(&d1).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &d1)
+                .bookmark_issues
+                .is_empty()
+        );
         let fn1 = outs[1]
             .package
             .read_part_string("word/footnotes.xml")

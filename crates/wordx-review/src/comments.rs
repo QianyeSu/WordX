@@ -316,15 +316,6 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
     Ok(out)
 }
 
-/// Parses `word/comments.xml` and enriches every item with `para_idx` and the exact
-/// anchored text captured between `<w:commentRangeStart w:id="..."/>` and `<w:commentRangeEnd w:id="..."/>`.
-pub fn parse_comments_with_anchors(
-    comments_xml: &str,
-    doc_xml: &str,
-) -> Result<Vec<CommentItem>, ReviewError> {
-    parse_comments_full(comments_xml, doc_xml, None)
-}
-
 /// Parses `word/comments.xml`, enriches anchor positions/text from `word/document.xml`, and
 /// optionally joins `word/commentsExtended.xml` by `w15:paraId` against `w14:paraId` to populate
 /// `resolved` (`w15:done="1"`) and `parent_id` (`w15:paraIdParent` resolved to parent comment ID).
@@ -915,74 +906,6 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
     Ok(scan_comment_anchors(doc_xml)?.ranges)
 }
 
-/// Inserts a reviewer comment (or reply) anchored to `selector` (and optionally a specific
-/// `target_text` substring inside that paragraph), creating or updating `word/comments.xml`,
-/// `word/commentsExtended.xml` (`w15:commentEx`), and `word/commentsIds.xml` (`w16cid:commentId`).
-#[allow(clippy::too_many_arguments)]
-pub fn add_comment(
-    doc_xml: &str,
-    existing_comments_xml: Option<&str>,
-    existing_comments_ext_xml: Option<&str>,
-    existing_comments_ids_xml: Option<&str>,
-    selector: &ParaSelector,
-    target_text: Option<&str>,
-    comment_text: &str,
-    author: &str,
-    initials: Option<&str>,
-    reply_to_id: Option<&str>,
-    date_iso: Option<&str>,
-) -> Result<AddCommentResult, ReviewError> {
-    add_comment_with_range(
-        doc_xml,
-        existing_comments_xml,
-        existing_comments_ext_xml,
-        existing_comments_ids_xml,
-        selector,
-        None,
-        target_text,
-        comment_text,
-        author,
-        initials,
-        reply_to_id,
-        date_iso,
-    )
-}
-
-/// Inserts a reviewer comment (or reply) anchored across a single paragraph `selector` or a
-/// multi-paragraph range `selector..end_selector` (and optionally starting at `target_text`).
-#[allow(clippy::too_many_arguments)]
-pub fn add_comment_with_range(
-    doc_xml: &str,
-    existing_comments_xml: Option<&str>,
-    existing_comments_ext_xml: Option<&str>,
-    existing_comments_ids_xml: Option<&str>,
-    selector: &ParaSelector,
-    end_selector: Option<&ParaSelector>,
-    target_text: Option<&str>,
-    comment_text: &str,
-    author: &str,
-    initials: Option<&str>,
-    reply_to_id: Option<&str>,
-    date_iso: Option<&str>,
-) -> Result<AddCommentResult, ReviewError> {
-    let (res, _) = add_comment_with_range_and_extensible(
-        doc_xml,
-        existing_comments_xml,
-        existing_comments_ext_xml,
-        existing_comments_ids_xml,
-        None,
-        selector,
-        end_selector,
-        target_text,
-        comment_text,
-        author,
-        initials,
-        reply_to_id,
-        date_iso,
-    )?;
-    Ok(res)
-}
-
 /// Inserts a reviewer comment (or reply) across OOXML comment parts and synchronizes
 /// `word/commentsExtensible.xml` (`w16cex:commentExtensible` + `w16cex:dateUtc`) when present.
 #[allow(clippy::too_many_arguments)]
@@ -1518,33 +1441,6 @@ fn insert_comment_end_in_para(
     } else {
         Err(ReviewError::Xml("malformed <w:p> element".into()))
     }
-}
-
-/// Selectively deletes comment `comment_id` from `word/comments.xml`, optional
-/// `word/commentsExtended.xml` / `word/commentsIds.xml`, and matching `<w:commentRangeStart>`,
-/// `<w:commentRangeEnd>`, and `<w:commentReference>` markers in `word/document.xml` via `PatchSet`.
-///
-/// When `cascade` is `true`, all descendant replies (linked via `w15:paraIdParent`) are also deleted.
-/// When `cascade` is `false`, direct replies are cleanly reparented to the deleted comment's parent
-/// (or promoted to top-level by removing `w15:paraIdParent`).
-pub fn delete_comment(
-    doc_xml: &str,
-    comments_xml: &str,
-    comments_ext_xml: Option<&str>,
-    comments_ids_xml: Option<&str>,
-    comment_id: &str,
-    cascade: bool,
-) -> Result<DeleteCommentResult, ReviewError> {
-    let (res, _) = delete_comment_with_extensible(
-        doc_xml,
-        comments_xml,
-        comments_ext_xml,
-        comments_ids_xml,
-        None,
-        comment_id,
-        cascade,
-    )?;
-    Ok(res)
 }
 
 /// Selectively deletes comment `comment_id` (and optionally descendant replies) across all
@@ -2558,12 +2454,14 @@ mod tests {
         let ext = r#"<?xml version="1.0" encoding="UTF-8"?><w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"></w15:commentsEx>"#;
         let ids = r#"<?xml version="1.0" encoding="UTF-8"?><w16cid:commentsIds xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid"></w16cid:commentsIds>"#;
 
-        let res = add_comment(
+        let (res, _) = add_comment_with_range_and_extensible(
             doc,
             None,
             Some(ext),
             Some(ids),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("tropical circulation"),
             "Define latitude bounds clearly.",
             "Reviewer 2",
@@ -2591,7 +2489,7 @@ mod tests {
         );
 
         let parsed =
-            parse_comments_with_anchors(&res.updated_comments_xml, &res.updated_doc_xml).unwrap();
+            parse_comments_full(&res.updated_comments_xml, &res.updated_doc_xml, None).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].para_idx, Some(0));
         assert_eq!(
@@ -2604,12 +2502,14 @@ mod tests {
     fn creates_comments_ext_and_ids_from_scratch_and_supports_threaded_reply_and_resolve() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First sentence here.</w:t></w:r></w:p></w:body></w:document>"#;
 
-        let res1 = add_comment(
+        let (res1, _) = add_comment_with_range_and_extensible(
             doc,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("First sentence"),
             "Parent comment.",
             "Reviewer 1",
@@ -2629,12 +2529,14 @@ mod tests {
         assert!(ids1.contains("<w16cid:commentsIds"));
         assert!(ids1.contains(&format!(r#"w16cid:durableId="{}""#, res1.durable_id_hex)));
 
-        let res2 = add_comment(
+        let (res2, _) = add_comment_with_range_and_extensible(
             &res1.updated_doc_xml,
             Some(&res1.updated_comments_xml),
             Some(ext1),
             Some(ids1),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("First sentence"),
             "Threaded reply.",
             "Author",
@@ -2723,12 +2625,14 @@ mod tests {
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Alpha beta gamma.</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph.</w:t></w:r></w:p></w:body></w:document>"#;
 
         // 1. Add parent comment (#1) on p0 ("Alpha")
-        let r1 = add_comment(
+        let (r1, _) = add_comment_with_range_and_extensible(
             doc,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Alpha"),
             "Parent note",
             "Reviewer 1",
@@ -2739,12 +2643,14 @@ mod tests {
         .unwrap();
 
         // 2. Add reply (#2) to #1
-        let r2 = add_comment(
+        let (r2, _) = add_comment_with_range_and_extensible(
             &r1.updated_doc_xml,
             Some(&r1.updated_comments_xml),
             r1.updated_comments_ext_xml.as_deref(),
             r1.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Alpha"),
             "Child reply",
             "Author",
@@ -2755,12 +2661,14 @@ mod tests {
         .unwrap();
 
         // 3. Add unrelated resolved comment (#3) on p1 ("Second")
-        let r3 = add_comment(
+        let (r3, _) = add_comment_with_range_and_extensible(
             &r2.updated_doc_xml,
             Some(&r2.updated_comments_xml),
             r2.updated_comments_ext_xml.as_deref(),
             r2.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(1),
+            None,
             Some("Second"),
             "Keep me",
             "Reviewer 2",
@@ -2789,11 +2697,12 @@ mod tests {
         assert_eq!(full[2].parent_id, None);
 
         // Non-cascade delete of #1 reparents #2 cleanly (clears paraIdParent) and preserves #2 and #3
-        let del_single = delete_comment(
+        let (del_single, _) = delete_comment_with_extensible(
             &r3.updated_doc_xml,
             &r3.updated_comments_xml,
             Some(&ext3),
             r3.updated_comments_ids_xml.as_deref(),
+            None,
             "1",
             false,
         )
@@ -2818,11 +2727,12 @@ mod tests {
         assert!(full_after_single[1].resolved);
 
         // Cascade delete of #1 on the original 3-comment doc removes both #1 and #2, keeping #3 intact
-        let del_cascade = delete_comment(
+        let (del_cascade, _) = delete_comment_with_extensible(
             &r3.updated_doc_xml,
             &r3.updated_comments_xml,
             Some(&ext3),
             r3.updated_comments_ids_xml.as_deref(),
+            None,
             "1",
             true,
         )
@@ -2857,8 +2767,9 @@ mod tests {
     #[test]
     fn adds_comment_spanning_multiple_paragraphs() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First paragraph.</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph.</w:t></w:r></w:p></w:body></w:document>"#;
-        let res = add_comment_with_range(
+        let (res, _) = add_comment_with_range_and_extensible(
             doc,
+            None,
             None,
             None,
             None,
@@ -2876,7 +2787,7 @@ mod tests {
         verify_well_formed_xml(&res.updated_doc_xml).unwrap();
         assert_eq!(res.anchored_text, "First paragraph.\nSecond paragraph.");
         let parsed =
-            parse_comments_with_anchors(&res.updated_comments_xml, &res.updated_doc_xml).unwrap();
+            parse_comments_full(&res.updated_comments_xml, &res.updated_doc_xml, None).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].para_idx, Some(0));
         assert_eq!(
@@ -3025,12 +2936,14 @@ mod tests {
     fn resolve_comment_cascades_across_nested_replies_and_reopens_cleanly() {
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Thread A and Thread B.</w:t></w:r></w:p></w:body></w:document>"#;
 
-        let r1 = add_comment(
+        let (r1, _) = add_comment_with_range_and_extensible(
             doc,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Thread A"),
             "Root comment",
             "Reviewer 1",
@@ -3039,12 +2952,14 @@ mod tests {
             Some("2026-12-01T00:00:00Z"),
         )
         .unwrap();
-        let r2 = add_comment(
+        let (r2, _) = add_comment_with_range_and_extensible(
             &r1.updated_doc_xml,
             Some(&r1.updated_comments_xml),
             r1.updated_comments_ext_xml.as_deref(),
             r1.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Thread A"),
             "Reply 1",
             "Author",
@@ -3053,12 +2968,14 @@ mod tests {
             Some("2026-12-01T00:01:00Z"),
         )
         .unwrap();
-        let r3 = add_comment(
+        let (r3, _) = add_comment_with_range_and_extensible(
             &r2.updated_doc_xml,
             Some(&r2.updated_comments_xml),
             r2.updated_comments_ext_xml.as_deref(),
             r2.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Thread A"),
             "Nested reply 2",
             "Reviewer 1",
@@ -3067,12 +2984,14 @@ mod tests {
             Some("2026-12-01T00:02:00Z"),
         )
         .unwrap();
-        let r4 = add_comment(
+        let (r4, _) = add_comment_with_range_and_extensible(
             &r3.updated_doc_xml,
             Some(&r3.updated_comments_xml),
             r3.updated_comments_ext_xml.as_deref(),
             r3.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("Thread B"),
             "Unrelated root",
             "Reviewer 2",
@@ -3210,12 +3129,14 @@ mod tests {
     fn comment_on_end_entirety_and_first_run_of_ins_produces_balanced_xml() {
         // 1. Comment at the end of a <w:ins> run.
         let doc_end = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>say hello</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
-        let res_end = add_comment(
+        let (res_end, _) = add_comment_with_range_and_extensible(
             doc_end,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("hello"),
             "At end of ins",
             "Reviewer",
@@ -3227,19 +3148,24 @@ mod tests {
         verify_well_formed_xml(&res_end.updated_doc_xml).unwrap();
         let idx_end = DocumentIndex::parse(&res_end.updated_doc_xml).unwrap();
         assert_eq!(idx_end.paragraphs[0].final_text, "say hello");
-        let parsed_end =
-            parse_comments_with_anchors(&res_end.updated_comments_xml, &res_end.updated_doc_xml)
-                .unwrap();
+        let parsed_end = parse_comments_full(
+            &res_end.updated_comments_xml,
+            &res_end.updated_doc_xml,
+            None,
+        )
+        .unwrap();
         assert_eq!(parsed_end[0].anchored_text.as_deref(), Some("hello"));
 
         // 2. Comment covering the entirety of a <w:ins>.
         let doc_full = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>hello</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
-        let res_full = add_comment(
+        let (res_full, _) = add_comment_with_range_and_extensible(
             doc_full,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("hello"),
             "Entire ins",
             "Reviewer",
@@ -3255,12 +3181,14 @@ mod tests {
 
         // 3. Comment on the first run of a multi-run <w:ins>.
         let doc_multi = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t xml:space="preserve">first run </w:t></w:r><w:r><w:t>second run</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
-        let res_multi = add_comment(
+        let (res_multi, _) = add_comment_with_range_and_extensible(
             doc_multi,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("first run "),
             "First run only",
             "Reviewer",
@@ -3273,9 +3201,10 @@ mod tests {
         let idx_multi = DocumentIndex::parse(&res_multi.updated_doc_xml).unwrap();
         assert_eq!(idx_multi.paragraphs[0].final_text, "first run second run");
         assert_eq!(idx_multi.revision_stats.ins_count, 2);
-        let parsed_multi = parse_comments_with_anchors(
+        let parsed_multi = parse_comments_full(
             &res_multi.updated_comments_xml,
             &res_multi.updated_doc_xml,
+            None,
         )
         .unwrap();
         assert_eq!(parsed_multi[0].anchored_text.as_deref(), Some("first run "));
@@ -3301,12 +3230,14 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
 
-        let r0 = add_comment(
+        let (r0, _) = add_comment_with_range_and_extensible(
             doc,
             None,
             None,
             None,
+            None,
             &ParaSelector::Index(0),
+            None,
             Some("ee bold italic2 mo"),
             "Check multi-run style",
             "Reviewer",
@@ -3338,12 +3269,14 @@ mod tests {
         assert!(r0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t xml:space="preserve"> mo</w:t></w:r><w:commentRangeEnd"#));
         assert!(r0.updated_doc_xml.contains(r#"<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/></w:rPr><w:t>no</w:t></w:r>"#));
 
-        let r1 = add_comment(
+        let (r1, _) = add_comment_with_range_and_extensible(
             &r0.updated_doc_xml,
             Some(&r0.updated_comments_xml),
             r0.updated_comments_ext_xml.as_deref(),
             r0.updated_comments_ids_xml.as_deref(),
+            None,
             &ParaSelector::Index(1),
+            None,
             Some("See bold*"),
             "Check ins style",
             "Reviewer",
@@ -3354,7 +3287,7 @@ mod tests {
         .unwrap();
         crate::track::assert_clean_ins_xml(&r1.updated_doc_xml, "comments_multi_ins");
         let parsed =
-            parse_comments_with_anchors(&r1.updated_comments_xml, &r1.updated_doc_xml).unwrap();
+            parse_comments_full(&r1.updated_comments_xml, &r1.updated_doc_xml, None).unwrap();
         assert_eq!(
             parsed[0].anchored_text.as_deref(),
             Some("ee bold italic2 mo")

@@ -3335,8 +3335,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::bookmarks::{list_bookmarks, validate_bookmarks};
+    use crate::bookmarks::list_bookmarks;
     use crate::styles::list_styles;
+    use crate::validate_scan::PartValidationScan;
     use wordx_span::DocumentIndex;
 
     struct MemPkg {
@@ -3495,7 +3496,11 @@ mod tests {
         assert_eq!(bms.len(), 2);
         assert_ne!(bms[0].id, bms[1].id);
         assert_ne!(bms[0].name, bms[1].name);
-        assert!(validate_bookmarks(&out_doc).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &out_doc)
+                .bookmark_issues
+                .is_empty()
+        );
 
         // Check styles preserved & imported without duplicate w:default.
         let out_styles = String::from_utf8(base.parts["word/styles.xml"].clone()).unwrap();
@@ -3944,7 +3949,11 @@ mod tests {
 
         let out_doc = String::from_utf8(base.parts["word/document.xml"].clone()).unwrap();
         verify_well_formed_xml(&out_doc).unwrap();
-        assert!(validate_bookmarks(&out_doc).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &out_doc)
+                .bookmark_issues
+                .is_empty()
+        );
 
         // Forward hyperlink in document body & hyperlink inside footnote both point to sec1_m1.
         assert!(out_doc.contains(r#"<w:hyperlink w:anchor="sec1_m1">"#));

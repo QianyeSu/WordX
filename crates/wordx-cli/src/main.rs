@@ -55,9 +55,10 @@ use edit_cmds::{
     cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
-    cmd_figure_audit_with_opts, cmd_figure_insert_with_opts, cmd_figure_link, cmd_figure_list,
-    cmd_figure_props, cmd_figure_renumber, cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync,
-    cmd_xref_list, cmd_xref_sync,
+    XrefLinkCmdOptions, XrefReorderCmdOptions, XrefSyncCmdOptions, cmd_figure_audit_with_opts,
+    cmd_figure_insert_with_opts, cmd_figure_link, cmd_figure_list, cmd_figure_props,
+    cmd_figure_renumber, cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list,
+    cmd_xref_sync,
 };
 use format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
@@ -150,6 +151,107 @@ struct TrackArgs {
     /// Author name recorded on Track Changes elements (defaults to configured wordx author)
     #[arg(long)]
     author: Option<String>,
+}
+
+/// Shared arguments for `figure sync` and `table sync`.
+#[derive(Debug, Clone, Args)]
+struct XrefSyncArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Numbering scope (`main`, `extended_data`, or `supplementary`)
+    #[arg(long, default_value = "main")]
+    scope: String,
+    /// Numbering mode (`auto`, `flat`, or `chapter`)
+    #[arg(long)]
+    numbering: Option<String>,
+    /// Explicit chapter prefix for chapter-style numbering (e.g. `1` or `2`)
+    #[arg(long)]
+    chapter: Option<String>,
+    /// Custom caption label prefix(es) (comma-separated, e.g. `Fig.,图` or `Table,表`)
+    #[arg(long)]
+    label: Option<String>,
+    /// Sibling `.docx` files whose cross-references should also be synced
+    #[arg(long = "cross-docs", num_args = 1..)]
+    cross_docs: Vec<PathBuf>,
+    #[command(flatten)]
+    track_args: TrackArgs,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl XrefSyncArgs {
+    fn to_cmd_opts<'a>(&'a self, cfg: &'a WordxConfig) -> XrefSyncCmdOptions<'a> {
+        XrefSyncCmdOptions {
+            output: self.commit.output.as_deref(),
+            scope: &self.scope,
+            numbering: self.numbering.as_deref(),
+            chapter: self.chapter.as_deref(),
+            custom_label: self.label.as_deref(),
+            cross_docs: &self.cross_docs,
+            track: self.track_args.track,
+            author: self.track_args.author.as_deref().unwrap_or(&cfg.author),
+            json_out: self.json,
+        }
+    }
+}
+
+/// Shared arguments for `figure reorder` and `table reorder`.
+#[derive(Debug, Clone, Args)]
+struct XrefReorderArgs {
+    #[command(flatten)]
+    sync: XrefSyncArgs,
+    /// New 1-based sequence permutation (comma-separated, e.g. `2,1,3`)
+    #[arg(long)]
+    order: Option<String>,
+    /// 1-based number(s) or range to delete (e.g. `4` or `1-2`)
+    #[arg(long)]
+    delete: Option<String>,
+}
+
+impl XrefReorderArgs {
+    fn to_cmd_opts<'a>(&'a self, cfg: &'a WordxConfig) -> XrefReorderCmdOptions<'a> {
+        XrefReorderCmdOptions {
+            sync: self.sync.to_cmd_opts(cfg),
+            order_spec: self.order.as_deref(),
+            delete_spec: self.delete.as_deref(),
+        }
+    }
+}
+
+/// Shared arguments for `figure link` and `table link`.
+#[derive(Debug, Clone, Args)]
+struct XrefLinkArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Numbering scope (`main`, `extended_data`, or `supplementary`)
+    #[arg(long, default_value = "main")]
+    scope: String,
+    /// Numbering mode (`auto`, `flat`, or `chapter`)
+    #[arg(long)]
+    numbering: Option<String>,
+    /// Custom caption label prefix(es) (comma-separated)
+    #[arg(long)]
+    label: Option<String>,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl XrefLinkArgs {
+    fn to_cmd_opts(&self) -> XrefLinkCmdOptions<'_> {
+        XrefLinkCmdOptions {
+            output: self.commit.output.as_deref(),
+            scope: &self.scope,
+            numbering: self.numbering.as_deref(),
+            custom_label: self.label.as_deref(),
+            json_out: self.json,
+        }
+    }
 }
 
 /// Composable paragraph scope filters shared across `read`, `search`, `lint`, `locate`, `review list`, and `math list`.
@@ -1243,120 +1345,18 @@ enum TableCmd {
     },
     /// Auto-sync table numbers 1..N (or chapter-numbered e.g. 表1-2) across captions and prose mentions
     Sync {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Explicit chapter prefix for chapter-style numbering (e.g. `1` or `2`)
-        #[arg(long)]
-        chapter: Option<String>,
-        /// Custom table caption label prefix(es) (comma-separated, e.g. `Table,表`)
-        #[arg(long)]
-        label: Option<String>,
-        /// Sibling `.docx` files whose cross-references to these tables should also be updated
-        #[arg(long = "cross-docs", num_args = 1..)]
-        cross_docs: Vec<PathBuf>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefSyncArgs,
     },
     /// Physically delete/reorder table+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// New 1-based table sequence permutation (comma-separated, e.g. `2,1,3`)
-        #[arg(long)]
-        order: Option<String>,
-        /// 1-based table number(s) or range to delete (e.g. `4` or `1-2`)
-        #[arg(long)]
-        delete: Option<String>,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Explicit chapter prefix for chapter-style numbering
-        #[arg(long)]
-        chapter: Option<String>,
-        /// Custom table caption label prefix(es) (comma-separated)
-        #[arg(long)]
-        label: Option<String>,
-        /// Sibling `.docx` files whose cross-references should be updated alongside reorder/delete
-        #[arg(long = "cross-docs", num_args = 1..)]
-        cross_docs: Vec<PathBuf>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefReorderArgs,
     },
     /// Upgrade plain-text table captions & prose mentions into native bookmarks + SEQ/REF fields
     Link {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Custom table caption label prefix(es) (comma-separated)
-        #[arg(long)]
-        label: Option<String>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefLinkArgs,
     },
     /// Apply a table formatting preset (three-line, apa, ieee, grid)
     Style {
@@ -2977,120 +2977,18 @@ enum FigureCmd {
     },
     /// Auto-sync figure numbers (supports Fig. 1, fig1, Fig. S1, 图1-2, bilingual captions, ranges & lists)
     Sync {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Explicit chapter prefix for chapter-style numbering
-        #[arg(long)]
-        chapter: Option<String>,
-        /// Custom figure caption label prefix(es) (comma-separated, e.g. `Fig.,图`)
-        #[arg(long)]
-        label: Option<String>,
-        /// Sibling `.docx` files whose figure cross-references should also be synced
-        #[arg(long = "cross-docs", num_args = 1..)]
-        cross_docs: Vec<PathBuf>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefSyncArgs,
     },
     /// Physically delete/reorder figure+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// New 1-based figure sequence permutation (comma-separated, e.g. `2,1,3`)
-        #[arg(long)]
-        order: Option<String>,
-        /// 1-based figure number(s) or range to delete (e.g. `4` or `1-2`)
-        #[arg(long)]
-        delete: Option<String>,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Explicit chapter prefix for chapter-style numbering
-        #[arg(long)]
-        chapter: Option<String>,
-        /// Custom figure caption label prefix(es) (comma-separated)
-        #[arg(long)]
-        label: Option<String>,
-        /// Sibling `.docx` files whose cross-references should be updated alongside reorder/delete
-        #[arg(long = "cross-docs", num_args = 1..)]
-        cross_docs: Vec<PathBuf>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefReorderArgs,
     },
     /// Upgrade plain-text figure captions & prose mentions into Word native bookmarks + SEQ/REF fields
     Link {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Numbering scope (`main`, `extended_data`, or `supplementary`)
-        #[arg(long, default_value = "main")]
-        scope: String,
-        /// Numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Custom figure caption label prefix(es) (comma-separated)
-        #[arg(long)]
-        label: Option<String>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        args: XrefLinkArgs,
     },
     /// Edit DrawingML figure properties (alt-text, title, width/height/scale, wrap, alignment)
     Props {
@@ -6129,82 +6027,20 @@ fn run_main() -> u8 {
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
             ),
-            TableCmd::Sync {
-                file,
-                scope,
-                numbering,
-                chapter,
-                label,
-                cross_docs,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_table_sync(
-                &file,
-                output.as_deref(),
-                &scope,
-                numbering.as_deref(),
-                chapter.as_deref(),
-                label.as_deref(),
-                &cross_docs,
-                track,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            TableCmd::Sync { args } => cmd_table_sync(
+                &args.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.commit, &cfg),
             ),
-            TableCmd::Reorder {
-                file,
-                scope,
-                order,
-                delete,
-                numbering,
-                chapter,
-                label,
-                cross_docs,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_table_reorder(
-                &file,
-                output.as_deref(),
-                &scope,
-                order.as_deref(),
-                delete.as_deref(),
-                numbering.as_deref(),
-                chapter.as_deref(),
-                label.as_deref(),
-                &cross_docs,
-                track,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            TableCmd::Reorder { args } => cmd_table_reorder(
+                &args.sync.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.sync.commit, &cfg),
             ),
-            TableCmd::Link {
-                file,
-                scope,
-                numbering,
-                label,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_table_link(
-                &file,
-                output.as_deref(),
-                &scope,
-                numbering.as_deref(),
-                label.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            TableCmd::Link { args } => cmd_table_link(
+                &args.file,
+                &args.to_cmd_opts(),
+                make_commit_args(&args.commit, &cfg),
             ),
             TableCmd::Style {
                 file,
@@ -7317,6 +7153,7 @@ fn run_main() -> u8 {
                     allow_http,
                     configured_sources: cfg.to_csl_source_overrides(),
                     dry_run,
+                    ..Default::default()
                 },
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -7549,82 +7386,20 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            FigureCmd::Sync {
-                file,
-                scope,
-                numbering,
-                chapter,
-                label,
-                cross_docs,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_figure_sync(
-                &file,
-                output.as_deref(),
-                &scope,
-                numbering.as_deref(),
-                chapter.as_deref(),
-                label.as_deref(),
-                &cross_docs,
-                track,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            FigureCmd::Sync { args } => cmd_figure_sync(
+                &args.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.commit, &cfg),
             ),
-            FigureCmd::Reorder {
-                file,
-                scope,
-                order,
-                delete,
-                numbering,
-                chapter,
-                label,
-                cross_docs,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_figure_reorder(
-                &file,
-                output.as_deref(),
-                &scope,
-                order.as_deref(),
-                delete.as_deref(),
-                numbering.as_deref(),
-                chapter.as_deref(),
-                label.as_deref(),
-                &cross_docs,
-                track,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            FigureCmd::Reorder { args } => cmd_figure_reorder(
+                &args.sync.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.sync.commit, &cfg),
             ),
-            FigureCmd::Link {
-                file,
-                scope,
-                numbering,
-                label,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_figure_link(
-                &file,
-                output.as_deref(),
-                &scope,
-                numbering.as_deref(),
-                label.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
+            FigureCmd::Link { args } => cmd_figure_link(
+                &args.file,
+                &args.to_cmd_opts(),
+                make_commit_args(&args.commit, &cfg),
             ),
             FigureCmd::Props {
                 file,
@@ -9807,6 +9582,134 @@ mod tests {
                     let parsed = Cli::try_parse_from(*argv)
                         .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
                     assert!(parsed.no_backup, "expected no_backup=true for {argv:?}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_figure_and_table_xref_subcommands() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                for sub in ["figure", "table"] {
+                    let sync = Cli::try_parse_from([
+                        "wordx",
+                        sub,
+                        "sync",
+                        "paper.docx",
+                        "--numbering",
+                        "chapter",
+                        "--chapter",
+                        "2",
+                        "--label",
+                        "Fig.,图",
+                        "--cross-docs",
+                        "a.docx",
+                        "b.docx",
+                        "-o",
+                        "out.docx",
+                        "--track",
+                        "--author",
+                        "Rev",
+                        "--dry-run",
+                        "--word-sync",
+                        "--if-match",
+                        "abc",
+                        "--json",
+                    ])
+                    .unwrap();
+                    let args = match sync.command {
+                        Commands::Figure {
+                            action: FigureCmd::Sync { args },
+                        }
+                        | Commands::Table {
+                            action: TableCmd::Sync { args },
+                        } => args,
+                        _ => panic!("expected {sub} sync"),
+                    };
+                    assert_eq!(args.file, PathBuf::from("paper.docx"));
+                    assert_eq!(args.scope, "main");
+                    assert_eq!(args.numbering.as_deref(), Some("chapter"));
+                    assert_eq!(args.chapter.as_deref(), Some("2"));
+                    assert_eq!(args.label.as_deref(), Some("Fig.,图"));
+                    assert_eq!(
+                        args.cross_docs,
+                        vec![PathBuf::from("a.docx"), PathBuf::from("b.docx")]
+                    );
+                    assert_eq!(args.commit.output, Some(PathBuf::from("out.docx")));
+                    assert!(
+                        args.track_args.track
+                            && args.commit.dry_run
+                            && args.commit.word_sync
+                            && args.json
+                    );
+                    assert_eq!(args.track_args.author.as_deref(), Some("Rev"));
+                    assert_eq!(args.commit.if_match.as_deref(), Some("abc"));
+
+                    let reorder = Cli::try_parse_from([
+                        "wordx",
+                        sub,
+                        "reorder",
+                        "paper.docx",
+                        "--scope",
+                        "supplementary",
+                        "--order",
+                        "2,1",
+                        "--delete",
+                        "3",
+                        "--cross-docs",
+                        "s.docx",
+                        "-o",
+                        "r.docx",
+                    ])
+                    .unwrap();
+                    let rargs = match reorder.command {
+                        Commands::Figure {
+                            action: FigureCmd::Reorder { args },
+                        }
+                        | Commands::Table {
+                            action: TableCmd::Reorder { args },
+                        } => args,
+                        _ => panic!("expected {sub} reorder"),
+                    };
+                    assert_eq!(rargs.sync.scope, "supplementary");
+                    assert_eq!(rargs.order.as_deref(), Some("2,1"));
+                    assert_eq!(rargs.delete.as_deref(), Some("3"));
+                    assert_eq!(rargs.sync.cross_docs, vec![PathBuf::from("s.docx")]);
+                    assert_eq!(rargs.sync.commit.output, Some(PathBuf::from("r.docx")));
+
+                    let link = Cli::try_parse_from([
+                        "wordx",
+                        sub,
+                        "link",
+                        "paper.docx",
+                        "--numbering",
+                        "flat",
+                        "--label",
+                        "Lbl",
+                        "-o",
+                        "l.docx",
+                        "--dry-run",
+                        "--json",
+                    ])
+                    .unwrap();
+                    let largs = match link.command {
+                        Commands::Figure {
+                            action: FigureCmd::Link { args },
+                        }
+                        | Commands::Table {
+                            action: TableCmd::Link { args },
+                        } => args,
+                        _ => panic!("expected {sub} link"),
+                    };
+                    assert_eq!(largs.scope, "main");
+                    assert_eq!(largs.numbering.as_deref(), Some("flat"));
+                    assert_eq!(largs.label.as_deref(), Some("Lbl"));
+                    assert_eq!(largs.commit.output, Some(PathBuf::from("l.docx")));
+                    assert!(largs.commit.dry_run && largs.json);
                 }
             })
             .unwrap()

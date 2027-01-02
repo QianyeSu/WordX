@@ -972,3 +972,315 @@ fn mcp_auto_discovered_zotero_env_and_home_enforce_sandbox() {
     let search = parse_tool_payload(&ok_resps[1]);
     assert_eq!(search["hits"][0]["title"], "SANDBOX_ESCAPE_CANARY_ITEM");
 }
+
+#[test]
+fn mcp_style_slugs_do_not_probe_cwd_files_outside_allow_dir() {
+    let dir = TempDirGuard::create_unique("wordx_mcp_style_slug_cwd_isolation");
+    let sandbox_dir = dir.join("sandbox");
+    let cwd_dir = dir.join("separate_cwd");
+    fs::create_dir_all(&sandbox_dir).unwrap();
+    fs::create_dir_all(&cwd_dir).unwrap();
+
+    // Place a canary XML file in the server process CWD (outside --allow-dir).
+    fs::write(
+        cwd_dir.join("probe_target.xml"),
+        "<canary_root></canary_root>",
+    )
+    .unwrap();
+
+    // Create a valid sample .docx and a valid sandboxed .csl inside --allow-dir.
+    let sample_docx = sandbox_dir.join("sample.docx");
+    let bin = env!("CARGO_BIN_EXE_wordx");
+    let new_out = Command::new(bin)
+        .args([
+            "new",
+            sample_docx.to_str().unwrap(),
+            "--title",
+            "Sample",
+            "--author",
+            "Author",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "wordx new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    let sandbox_csl = sandbox_dir.join("allowed-custom.csl");
+    fs::write(
+        &sandbox_csl,
+        concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+            r#"<info><title>Allowed Custom Style</title><id>http://www.zotero.org/styles/allowed-custom</id><category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+        ),
+    )
+    .unwrap();
+
+    let sandbox_s = sandbox_dir.display().to_string();
+    let sample_s = sample_docx.display().to_string();
+    let sandbox_csl_s = sandbox_csl.display().to_string();
+
+    let run_session = |extra_args: &[&str], requests: &[Value]| -> Vec<Value> {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&cwd_dir)
+            .arg("mcp")
+            .args(extra_args)
+            .env_remove("WORDX_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for req in requests {
+                writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "mcp exited with error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    };
+
+    // 1. Read-only mode: styles_info and dry-run sync must NOT probe CWD probe_target.xml,
+    //    while valid slugs, Zotero URIs, and sandboxed .csl paths still resolve.
+    let ro_resps = run_session(
+        &["--allow-dir", &sandbox_s, "--read-only"],
+        &[
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": "probe_target.xml" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": "nonexistent_probe_xyz" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "sync", "file": &sample_s, "csl": "probe_target.xml", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": "nature" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": "http://www.zotero.org/styles/nature" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": &sandbox_csl_s } }
+            }),
+        ],
+    );
+    assert_eq!(ro_resps.len(), 6);
+
+    let r2_text = ro_resps[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let r3_text = ro_resps[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    let r4_text = ro_resps[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(ro_resps[0]["result"]["isError"], true, "{}", ro_resps[0]);
+    assert_eq!(ro_resps[1]["result"]["isError"], true, "{}", ro_resps[1]);
+    assert_eq!(ro_resps[2]["result"]["isError"], true, "{}", ro_resps[2]);
+    assert!(
+        !r2_text.contains("canary_root"),
+        "styles_info leaked CWD file content: {r2_text}"
+    );
+    assert!(
+        !r4_text.contains("canary_root"),
+        "dry-run sync leaked CWD file content: {r4_text}"
+    );
+    let r2_msg = serde_json::from_str::<Value>(r2_text).unwrap()["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let r3_msg = serde_json::from_str::<Value>(r3_text).unwrap()["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert_eq!(
+        r2_msg.replace("probe_target.xml", "<STYLE>"),
+        r3_msg.replace("nonexistent_probe_xyz", "<STYLE>"),
+        "probe_target.xml and nonexistent_probe_xyz must produce identical not-found error message"
+    );
+
+    let nature_info = parse_tool_payload(&ro_resps[3]);
+    assert_eq!(nature_info["slug"], "nature");
+    let uri_info = parse_tool_payload(&ro_resps[4]);
+    assert_eq!(uri_info["slug"], "nature");
+    let custom_info = parse_tool_payload(&ro_resps[5]);
+    assert_eq!(custom_info["title"], "Allowed Custom Style");
+
+    // 2. Read-write mode dry-run: switch_style and sync_fields must also NOT probe CWD probe_target.xml.
+    let rw_resps = run_session(
+        &["--allow-dir", &sandbox_s],
+        &[
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "switch_style", "file": &sample_s, "style": "probe_target.xml", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_eq_xref", "arguments": { "action": "sync_fields", "file": &sample_s, "offline_cite_preview": true, "cite_style": "probe_target.xml", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "sync", "file": &sample_s, "csl": "probe_target.xml", "dry_run": true } }
+            }),
+        ],
+    );
+    assert_eq!(rw_resps.len(), 3);
+    for resp in &rw_resps {
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let body = resp.to_string();
+        assert!(
+            !body.contains("canary_root"),
+            "MCP style action leaked CWD file content: {body}"
+        );
+    }
+}
+
+#[test]
+fn mcp_sync_slug_expands_home_redacted_installed_path_and_checks_sandbox_first() {
+    let dir = TempDirGuard::create_unique("wordx_mcp_sync_tilde_expand");
+    let sandbox_dir = dir.join("sandbox");
+    let styles_dir = sandbox_dir.join("styles");
+    fs::create_dir_all(&styles_dir).unwrap();
+
+    let sample_docx = sandbox_dir.join("sample.docx");
+    let bin = env!("CARGO_BIN_EXE_wordx");
+    let new_out = Command::new(bin)
+        .args([
+            "new",
+            sample_docx.to_str().unwrap(),
+            "--title",
+            "Sample",
+            "--author",
+            "Author",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        new_out.status.success(),
+        "wordx new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    let csl_xml = concat!(
+        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+        r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">"#,
+        r#"<info><title>Home Redacted Style</title><id>http://www.zotero.org/styles/home-redacted</id><category citation-format="numeric"/></info>"#,
+        r#"<citation><layout prefix="[" suffix="]"><text variable="citation-number"/></layout></citation>"#,
+        r#"</style>"#,
+    );
+    fs::write(styles_dir.join("home-redacted.csl"), csl_xml).unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_csl = outside_dir.join("escaped-style.csl");
+        fs::write(
+            &outside_csl,
+            csl_xml.replace("home-redacted", "escaped-style"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_csl, styles_dir.join("escaped-style.csl")).unwrap();
+    }
+
+    let sandbox_s = sandbox_dir.display().to_string();
+    let styles_s = styles_dir.display().to_string();
+    let sample_s = sample_docx.display().to_string();
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut requests = vec![json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "wordx_cite_sync_preview",
+            "arguments": {
+                "action": "sync",
+                "file": &sample_s,
+                "csl": "home-redacted",
+                "styles_dir": &styles_s,
+                "dry_run": true
+            }
+        }
+    })];
+    #[cfg(unix)]
+    requests.push(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "wordx_cite_sync_preview",
+            "arguments": {
+                "action": "sync",
+                "file": &sample_s,
+                "csl": "escaped-style",
+                "styles_dir": &styles_s,
+                "dry_run": true
+            }
+        }
+    }));
+
+    // Point HOME and USERPROFILE at sandbox_dir so parse_csl_style_header_from_reader
+    // stores a home-redacted `~/styles/home-redacted.csl` installed_path on all platforms.
+    let mut cmd = Command::new(bin);
+    cmd.arg("mcp")
+        .args(["--allow-dir", &sandbox_s])
+        .env("HOME", &sandbox_dir)
+        .env("USERPROFILE", &sandbox_dir)
+        .env_remove("WORDX_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "mcp exited with error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resps: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+
+    assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+    let payload = parse_tool_payload(&resps[0]);
+    assert_eq!(payload["report"]["engine"], "csl-1.0.2");
+
+    #[cfg(unix)]
+    {
+        assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+        let err_text = resps[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            err_text.contains("access denied") || err_text.contains("outside allowed MCP sandbox"),
+            "expected sandbox access denied for symlinked style outside allow-dir, got: {err_text}"
+        );
+    }
+}
