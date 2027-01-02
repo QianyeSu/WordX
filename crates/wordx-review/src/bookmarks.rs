@@ -553,158 +553,6 @@ pub fn delete_bookmark(
     })
 }
 
-/// Validates structural integrity of `<w:bookmarkStart>` and `<w:bookmarkEnd>` markers,
-/// flagging unpaired starts, unpaired ends, and duplicate `<w:bookmarkStart w:id="..."/>` IDs.
-pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
-    let mut reader = Reader::from_str(doc_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut issues = Vec::new();
-    let mut seen_start_ids: HashSet<String> = HashSet::new();
-    let mut open_starts: Vec<(String, Option<String>, Option<usize>)> = Vec::new();
-    let mut next_para_idx = 0usize;
-    let mut para_stack: Vec<usize> = Vec::new();
-    let mut fallback_depth = 0usize;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth += 1;
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match qn.as_ref() {
-                    "w:p" => {
-                        let idx = next_para_idx;
-                        next_para_idx += 1;
-                        para_stack.push(idx);
-                    }
-                    "w:bookmarkStart" => validate_handle_start(
-                        e,
-                        para_stack.last().copied(),
-                        &mut seen_start_ids,
-                        &mut open_starts,
-                        &mut issues,
-                    ),
-                    "w:bookmarkEnd" => validate_handle_end(
-                        e,
-                        para_stack.last().copied(),
-                        &mut open_starts,
-                        &mut issues,
-                    ),
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                if fallback_depth > 0 {
-                    continue;
-                }
-                match e.name().as_ref() {
-                    "w:p" => next_para_idx += 1,
-                    "w:bookmarkStart" => validate_handle_start(
-                        e,
-                        para_stack.last().copied(),
-                        &mut seen_start_ids,
-                        &mut open_starts,
-                        &mut issues,
-                    ),
-                    "w:bookmarkEnd" => validate_handle_end(
-                        e,
-                        para_stack.last().copied(),
-                        &mut open_starts,
-                        &mut issues,
-                    ),
-                    _ => {}
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let qn = e.name();
-                if qn.as_ref() == "mc:Fallback" {
-                    fallback_depth = fallback_depth.saturating_sub(1);
-                    continue;
-                }
-                if fallback_depth > 0 {
-                    continue;
-                }
-                if qn.as_ref() == "w:p" {
-                    para_stack.pop();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for (id, name, para_idx) in open_starts {
-        let name_suffix = name
-            .as_deref()
-            .map(|n| format!(" name='{n}'"))
-            .unwrap_or_default();
-        issues.push(BookmarkIssue {
-            kind: "unpaired_start".to_string(),
-            id: id.clone(),
-            name,
-            para_idx,
-            message: format!(
-                "unpaired <w:bookmarkStart w:id='{id}'{name_suffix}/> without matching <w:bookmarkEnd>"
-            ),
-        });
-    }
-
-    issues
-}
-
-fn validate_handle_start(
-    e: &quick_xml::events::BytesStart<'_>,
-    cur_p: Option<usize>,
-    seen_start_ids: &mut HashSet<String>,
-    open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
-    issues: &mut Vec<BookmarkIssue>,
-) {
-    let Some(id) = wordx_span::attr_value_lossy(e, "w:id") else {
-        return;
-    };
-    let name = wordx_span::attr_value_lossy(e, "w:name");
-    if !seen_start_ids.insert(id.clone()) {
-        issues.push(BookmarkIssue {
-            kind: "duplicate_id".to_string(),
-            id: id.clone(),
-            name: name.clone(),
-            para_idx: cur_p,
-            message: format!("duplicate <w:bookmarkStart w:id='{id}'/>"),
-        });
-    }
-    open_starts.push((id, name, cur_p));
-}
-
-fn validate_handle_end(
-    e: &quick_xml::events::BytesStart<'_>,
-    cur_p: Option<usize>,
-    open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
-    issues: &mut Vec<BookmarkIssue>,
-) {
-    let Some(id) = wordx_span::attr_value_lossy(e, "w:id") else {
-        return;
-    };
-    if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
-        open_starts.remove(pos);
-    } else {
-        issues.push(BookmarkIssue {
-            kind: "unpaired_end".to_string(),
-            id: id.clone(),
-            name: None,
-            para_idx: cur_p,
-            message: format!(
-                "unpaired <w:bookmarkEnd w:id='{id}'/> without matching <w:bookmarkStart>"
-            ),
-        });
-    }
-}
-
 fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
     let mut max_id = 0u64;
@@ -732,6 +580,7 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validate_scan::PartValidationScan;
 
     #[test]
     fn lists_adds_deletes_and_validates_bookmarks() {
@@ -747,7 +596,11 @@ mod tests {
         let all = list_bookmarks(doc, true).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].name, "_GoBack");
-        assert!(validate_bookmarks(doc).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", doc)
+                .bookmark_issues
+                .is_empty()
+        );
 
         let added = add_bookmark(
             doc,
@@ -758,7 +611,11 @@ mod tests {
         .unwrap();
         assert_eq!(added.id, "1");
         assert_eq!(added.para_idx, 1);
-        assert!(validate_bookmarks(&added.updated_doc_xml).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &added.updated_doc_xml)
+                .bookmark_issues
+                .is_empty()
+        );
 
         let listed = list_bookmarks(&added.updated_doc_xml, false).unwrap();
         assert_eq!(listed.len(), 1);
@@ -786,7 +643,7 @@ mod tests {
             r#"<w:p><w:bookmarkEnd w:id="99"/></w:p>"#,
             r#"</w:body></w:document>"#
         );
-        let issues = validate_bookmarks(bad_doc);
+        let issues = PartValidationScan::scan("word/document.xml", bad_doc).bookmark_issues;
         let kinds: Vec<&str> = issues.iter().map(|i| i.kind.as_str()).collect();
         assert!(kinds.contains(&"duplicate_id"), "{issues:?}");
         assert!(kinds.contains(&"unpaired_start"), "{issues:?}");
@@ -804,7 +661,11 @@ mod tests {
         let res_full =
             add_bookmark(doc_full, &ParaSelector::Index(0), "BmFull", Some("hello")).unwrap();
         crate::track::assert_clean_ins_xml(&res_full.updated_doc_xml, "bookmarks_full");
-        assert!(validate_bookmarks(&res_full.updated_doc_xml).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &res_full.updated_doc_xml)
+                .bookmark_issues
+                .is_empty()
+        );
 
         let doc_mid = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -816,7 +677,11 @@ mod tests {
             add_bookmark(doc_mid, &ParaSelector::Index(0), "BmMid", Some("beta")).unwrap();
         let idx_mid = crate::track::assert_clean_ins_xml(&res_mid.updated_doc_xml, "bookmarks_mid");
         assert_eq!(idx_mid.revision_stats.ins_count, 3);
-        assert!(validate_bookmarks(&res_mid.updated_doc_xml).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &res_mid.updated_doc_xml)
+                .bookmark_issues
+                .is_empty()
+        );
 
         let doc_multi = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -870,7 +735,11 @@ mod tests {
             Some("ee bold italic2 mo"),
         )
         .unwrap();
-        assert!(validate_bookmarks(&res0.updated_doc_xml).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &res0.updated_doc_xml)
+                .bookmark_issues
+                .is_empty()
+        );
         assert!(
             res0.updated_doc_xml
                 .contains(r#"<w:r><w:t>S</w:t></w:r><w:bookmarkStart"#)
@@ -900,7 +769,11 @@ mod tests {
         )
         .unwrap();
         crate::track::assert_clean_ins_xml(&res1.updated_doc_xml, "bookmarks_multi_ins");
-        assert!(validate_bookmarks(&res1.updated_doc_xml).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &res1.updated_doc_xml)
+                .bookmark_issues
+                .is_empty()
+        );
         assert!(res1.updated_doc_xml.contains(r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>*</w:t></w:r></w:ins><w:bookmarkEnd"#));
     }
 }

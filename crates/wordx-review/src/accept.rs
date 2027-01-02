@@ -158,17 +158,6 @@ fn count_revision_words(text: &str) -> usize {
     words
 }
 
-/// Summarizes Track Changes revisions across `word/document.xml` with per-author
-/// counts, word-count deltas, and paragraph hotspots.
-pub fn summarize_revisions(
-    doc_xml: &str,
-    index: &DocumentIndex,
-    author_filter: Option<&str>,
-) -> RevisionSummaryReport {
-    let entries = list_revisions(doc_xml, index);
-    summarize_revision_entries(&entries, author_filter, None)
-}
-
 /// Summarizes Track Changes revisions across multiple OOXML parts (`word/document.xml`,
 /// `word/footnotes.xml`, `word/endnotes.xml`, `word/header*.xml`, `word/footer*.xml`).
 pub fn summarize_revisions_in_parts(
@@ -2293,16 +2282,6 @@ fn accept_revisions_impl(
             hazards,
         },
     ))
-}
-
-/// Rejects all Track Changes (`<w:ins>`, `<w:del>`, `<w:moveFrom>`, `<w:moveTo>`, move range
-/// markers, `*PrChange`, and `<w:tblGridChange>`) in `word/document.xml`, restoring original
-/// content and property snapshots while guarding protected math and citations.
-pub fn reject_all_revisions(
-    doc_xml: &str,
-    index: &DocumentIndex,
-) -> Result<(String, RejectReport), ReviewError> {
-    reject_revisions(doc_xml, index, &RevisionFilter::default(), true)
 }
 
 /// Rejects matching Track Changes in `word/document.xml` using surgical byte-span patches:
@@ -4533,7 +4512,8 @@ mod tests {
         assert_eq!(idx_a.paragraphs[1].final_text, "Dest: moved clause.");
 
         // 2. Reject all: unwraps moveFrom + deletes moveTo + removes range markers + restores old tblGrid!
-        let (rej_all, rep_r) = reject_all_revisions(doc, &idx).unwrap();
+        let (rej_all, rep_r) =
+            reject_revisions(doc, &idx, &RevisionFilter::default(), true).unwrap();
         assert_eq!(rep_r.del_restored, 1);
         assert_eq!(rep_r.ins_removed, 1);
         assert_eq!(rep_r.prop_changes_removed, 1);
@@ -4567,7 +4547,7 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx_m = DocumentIndex::parse(math_move).unwrap();
-        assert!(reject_all_revisions(math_move, &idx_m).is_err());
+        assert!(reject_revisions(math_move, &idx_m, &RevisionFilter::default(), true).is_err());
     }
 
     #[test]
@@ -4598,7 +4578,7 @@ mod tests {
         assert_eq!(idx_a.paragraphs[0].final_text, "From: ");
         assert_eq!(idx_a.paragraphs[1].final_text, "To: alpha");
 
-        let (rej_all, _) = reject_all_revisions(doc, &idx).unwrap();
+        let (rej_all, _) = reject_revisions(doc, &idx, &RevisionFilter::default(), true).unwrap();
         wordx_span::verify_well_formed_xml(&rej_all).unwrap();
         assert!(!rej_all.contains("moveFromRangeStart"));
         assert!(!rej_all.contains("moveFromRangeEnd"));
@@ -4641,8 +4621,7 @@ mod tests {
             r#"<w:del w:id="14" w:author="Bob" w:date="2026-12-01T00:04:00Z"><w:r><w:delText>trim one two</w:delText></w:r></w:del></w:p>"#,
             r#"</w:body></w:document>"#,
         );
-        let idx = DocumentIndex::parse(doc).unwrap();
-        let rep = summarize_revisions(doc, &idx, None);
+        let rep = summarize_revisions_in_parts(&[("word/document.xml", doc)], None).unwrap();
 
         assert_eq!(rep.total_revisions, 6);
         assert_eq!(rep.insertions, 1);
@@ -4676,7 +4655,8 @@ mod tests {
         assert_eq!(rep.hotspots[0].total_revisions, 3);
         assert_eq!(rep.hotspots[1].location, "p2");
 
-        let alice_only = summarize_revisions(doc, &idx, Some("alice"));
+        let alice_only =
+            summarize_revisions_in_parts(&[("word/document.xml", doc)], Some("alice")).unwrap();
         assert_eq!(alice_only.total_revisions, 2);
         assert_eq!(alice_only.by_author.len(), 1);
         assert_eq!(alice_only.net_words, 1);
@@ -4832,7 +4812,8 @@ mod tests {
         assert!(!acc_alice.contains(r#"w:id="10""#));
 
         // 3. Reject all: strips <w:del/> tags cleanly and keeps paragraphs separate (removes <w:ins id="12">).
-        let (rej_all, rep_rej) = reject_all_revisions(doc, &idx).unwrap();
+        let (rej_all, rep_rej) =
+            reject_revisions(doc, &idx, &RevisionFilter::default(), true).unwrap();
         verify_well_formed_xml(&rej_all).unwrap();
         assert_eq!(rep_rej.del_restored, 2);
         assert_eq!(rep_rej.ins_removed, 1);
@@ -4985,7 +4966,8 @@ mod tests {
         assert!(rej_bob.contains(r#"<w:headerReference w:type="default" r:id="rId6"/>"#));
 
         // Reject ALL: also rejects Alice's <w:ins/> inside <w:rPr> without discarding it!
-        let (rej_all, rep_all) = reject_all_revisions(doc, &idx).unwrap();
+        let (rej_all, rep_all) =
+            reject_revisions(doc, &idx, &RevisionFilter::default(), true).unwrap();
         verify_well_formed_xml(&rej_all).unwrap();
         assert_eq!(rep_all.prop_changes_removed, 4);
         assert_eq!(rep_all.ins_removed, 1);
@@ -5033,7 +5015,8 @@ mod tests {
             r#"</w:tbl></w:body></w:document>"#,
         );
         let idx1 = DocumentIndex::parse(row1_doc).unwrap();
-        let (rej_row1, rep_row1) = reject_all_revisions(row1_doc, &idx1).unwrap();
+        let (rej_row1, rep_row1) =
+            reject_revisions(row1_doc, &idx1, &RevisionFilter::default(), true).unwrap();
         verify_well_formed_xml(&rej_row1).unwrap();
         assert_eq!(rep_row1.prop_changes_removed, 1);
         assert_eq!(rep_row1.del_restored, 1);
@@ -5058,7 +5041,8 @@ mod tests {
         let (_, rep_acc_all) = accept_all_revisions(doc_clean, &idx_clean).unwrap();
         assert!(rep_acc_all.hazards.is_empty());
 
-        let (_, rep_rej_all) = reject_all_revisions(doc_clean, &idx_clean).unwrap();
+        let (_, rep_rej_all) =
+            reject_revisions(doc_clean, &idx_clean, &RevisionFilter::default(), true).unwrap();
         assert!(rep_rej_all.hazards.is_empty());
 
         let (_, rep_rej_id) = reject_revisions(
@@ -5141,7 +5125,8 @@ mod tests {
             r#"</w:body></w:document>"#
         );
         let idx_r = DocumentIndex::parse(doc_reject).unwrap();
-        let (_, rep_r) = reject_all_revisions(doc_reject, &idx_r).unwrap();
+        let (_, rep_r) =
+            reject_revisions(doc_reject, &idx_r, &RevisionFilter::default(), true).unwrap();
         let codes_r: Vec<(String, Option<usize>)> = rep_r
             .hazards
             .iter()
@@ -5412,7 +5397,8 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx_a = DocumentIndex::parse(doc_plain_tails).unwrap();
-        let (out_a, rep_a) = reject_all_revisions(doc_plain_tails, &idx_a).unwrap();
+        let (out_a, rep_a) =
+            reject_revisions(doc_plain_tails, &idx_a, &RevisionFilter::default(), true).unwrap();
         verify_well_formed_xml(&out_a).unwrap();
         assert_eq!(rep_a.prop_changes_removed, 1);
         assert_eq!(out_a.matches("<w:rPr>").count(), 1);
@@ -5470,7 +5456,8 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx_c = DocumentIndex::parse(doc_nested_changes).unwrap();
-        let (out_c, rep_c) = reject_all_revisions(doc_nested_changes, &idx_c).unwrap();
+        let (out_c, rep_c) =
+            reject_revisions(doc_nested_changes, &idx_c, &RevisionFilter::default(), true).unwrap();
         verify_well_formed_xml(&out_c).unwrap();
         assert_eq!(rep_c.prop_changes_removed, 3);
         assert_eq!(out_c.matches("<w:rPr>").count(), 1);
@@ -5495,7 +5482,13 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx_d = DocumentIndex::parse(doc_empty_outer_base).unwrap();
-        let (out_d, rep_d) = reject_all_revisions(doc_empty_outer_base, &idx_d).unwrap();
+        let (out_d, rep_d) = reject_revisions(
+            doc_empty_outer_base,
+            &idx_d,
+            &RevisionFilter::default(),
+            true,
+        )
+        .unwrap();
         verify_well_formed_xml(&out_d).unwrap();
         assert_eq!(rep_d.prop_changes_removed, 1);
         assert_eq!(out_d.matches("<w:rPr>").count(), 1);
