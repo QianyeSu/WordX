@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -44,7 +44,7 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
-    apply_cite_audit_in_library_with_wal_and_options, apply_cite_bib_init,
+    apply_cite_audit_in_library_with_predecoded, apply_cite_bib_init,
     apply_cite_edit_with_specs_in_library_with_opts, apply_cite_export_bib,
     apply_cite_import_with_opts, apply_cite_inject_with_bbt_and_library, apply_cite_merge,
     apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_relink_with_styles_dir,
@@ -58,14 +58,18 @@ use crate::cite_cmds::{
     resolve_inject_display_and_locator_label, search_citations_data_with_bbt_and_library,
     search_citations_data_with_bbt_library_and_wal,
 };
+#[cfg(test)]
+use crate::commands::build_lint_issues;
 use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
-    apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill, apply_template_inspect,
-    apply_textbox_replace, build_inspect_report_fast, build_inspect_report_from_cached,
-    build_lint_issues, build_outline_report, build_read_page_with_scope,
-    build_stats_report_with_filter, build_validate_report_from_cached, collect_searchable_parts,
-    commit_package, detect_package_citations, open_docx_counted, paginate_items,
+    apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
+    apply_template_inspect_with_predecoded, apply_textbox_replace, build_inspect_report_fast,
+    build_inspect_report_from_cached, build_lint_issues_with_predecoded,
+    build_outline_report_with_predecoded, build_read_page_with_scope,
+    build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
+    build_validate_report_from_cached, collect_searchable_parts, commit_package,
+    detect_package_citations_with_predecoded, open_docx_counted, paginate_items,
     parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
     resolve_part_path, search_docx_parts_with_scope,
 };
@@ -80,7 +84,7 @@ use crate::doc_cmds::{
     apply_sanitize_with_options, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
     apply_sync_fields_full, apply_sync_frontmatter, build_link_check_report_for_part,
     ensure_settings_part_registered, inspect_package_security_and_metadata,
-    list_math_entries_with_scope, parse_custom_json_value, parse_list_items_input,
+    list_math_entries_with_scope_predecoded, parse_custom_json_value, parse_list_items_input,
     parse_math_selector,
 };
 use crate::edit_cmds::{
@@ -97,8 +101,8 @@ use crate::figure_cmds::{
 use crate::format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
     apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
-    apply_format_fonts, apply_format_landscape, apply_format_page_border, apply_format_page_break,
-    apply_format_page_num_with_opts, apply_format_page_pkg_with_settings,
+    apply_format_fonts_with_predecoded, apply_format_landscape, apply_format_page_border,
+    apply_format_page_break, apply_format_page_num_with_opts, apply_format_page_pkg_with_settings,
     apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
     apply_format_watermark, apply_header_footer_list, apply_header_footer_set_with_even_odd,
     apply_header_footer_unlink, apply_replace_font, parse_outline_level_opt,
@@ -107,9 +111,9 @@ use crate::format_cmds::{
 use crate::output::WriteHashes;
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
-    apply_review_accept_with_part, apply_review_export_clean, apply_review_list_with_part,
-    apply_review_merge_feedback, apply_review_reject_with_part, apply_review_summary,
-    apply_review_summary_with_part,
+    apply_review_accept_with_part, apply_review_export_clean,
+    apply_review_list_with_part_predecoded, apply_review_merge_feedback,
+    apply_review_reject_with_part, apply_review_summary_with_part_predecoded,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_convert_to_text, apply_table_delete_row_tracked,
@@ -3601,7 +3605,11 @@ fn dispatch_tool_with_opts(
         "wordx_outline" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let cached = doc_cache.get_or_load(&file)?;
-            let rep = build_outline_report(&cached.pkg, opt_str(args, "part"))?;
+            let rep = build_outline_report_with_predecoded(
+                &cached.pkg,
+                opt_str(args, "part"),
+                Some((&cached.doc_xml, &cached.doc_index)),
+            )?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_stats" => {
@@ -3646,8 +3654,12 @@ fn dispatch_tool_with_opts(
                 )
             } else {
                 let cached = doc_cache.get_or_load(&input)?;
-                let (stats, filtered_meta) =
-                    build_stats_report_with_filter(&cached.pkg, &opts, Some(&filter))?;
+                let (stats, filtered_meta) = build_stats_report_with_filter_predecoded(
+                    &cached.pkg,
+                    &opts,
+                    Some(&filter),
+                    Some(&cached.doc_xml),
+                )?;
                 (stats, filtered_meta, None, None)
             };
 
@@ -3679,8 +3691,11 @@ fn dispatch_tool_with_opts(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             if opt_bool(args, "template_inspect", false) {
                 let cached = doc_cache.get_or_load(&file)?;
-                let rep =
-                    apply_template_inspect(&cached.pkg, opt_bool(args, "include_sdt", false))?;
+                let rep = apply_template_inspect_with_predecoded(
+                    &cached.pkg,
+                    opt_bool(args, "include_sdt", false),
+                    Some(&cached.doc_xml),
+                )?;
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
             let view = parse_view(opt_str(args, "view"))?;
@@ -3864,20 +3879,32 @@ fn dispatch_tool_with_opts(
             let include_doc_issues = opt_bool(args, "include_doc_issues", false);
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
-            let mut issues = build_lint_issues(&cached.pkg, profile)?;
-            if !scope.is_empty() || range.is_some() {
-                let styles_xml = if cached.pkg.has_part("word/styles.xml") {
-                    Some(
-                        cached
-                            .pkg
-                            .read_part_string("word/styles.xml")
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
+            let need_scope_or_range = !scope.is_empty() || range.is_some();
+            let mut predecoded_parts = BTreeMap::new();
+            if need_scope_or_range && cached.pkg.has_part("word/styles.xml") {
+                predecoded_parts.insert(
+                    "word/styles.xml".to_string(),
+                    cached
+                        .pkg
+                        .read_part_string("word/styles.xml")
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            let decode_errors = BTreeMap::new();
+            let pkg_parts = cached.pkg.part_names();
+            let mut issues = build_lint_issues_with_predecoded(
+                &cached.pkg,
+                profile,
+                &pkg_parts,
+                &cached.doc_xml,
+                &cached.doc_index,
+                &predecoded_parts,
+                &decode_errors,
+            )?;
+            if need_scope_or_range {
+                let styles_xml = predecoded_parts.get("word/styles.xml").map(String::as_str);
                 let mut allowed_vec = scope
-                    .resolve(&cached.doc_xml, styles_xml.as_deref(), &cached.doc_index)
+                    .resolve(&cached.doc_xml, styles_xml, &cached.doc_index)
                     .map_err(|e| e.to_string())?;
                 if let Some(r) = range {
                     let (rs, re_excl) = parse_range(Some(r), cached.doc_index.paragraphs.len())?;
@@ -4110,7 +4137,10 @@ fn dispatch_tool_with_opts(
                     }
                     Ok(v)
                 } else {
-                    let cites = detect_package_citations(&cached.pkg)?;
+                    let cites = detect_package_citations_with_predecoded(
+                        &cached.pkg,
+                        Some((&cached.doc_xml, &cached.doc_index)),
+                    )?;
                     let paged = paginate_items(cites, offset, limit, max_bytes);
                     serde_json::to_value(paged).map_err(|e| e.to_string())
                 }
@@ -4308,8 +4338,9 @@ fn dispatch_tool_with_opts(
                 None
             };
             let cached = doc_cache.get_or_load(&file)?;
-            let (rep, wal_warning) = apply_cite_audit_in_library_with_wal_and_options(
+            let (rep, wal_warning) = apply_cite_audit_in_library_with_predecoded(
                 &cached.pkg,
+                Some(&cached.doc_xml),
                 explicit_db.as_deref(),
                 None,
                 bib_file.as_deref(),
@@ -4427,7 +4458,8 @@ fn dispatch_tool_with_opts(
                     serde_json::to_value(styles).map_err(|e| e.to_string())
                 }
                 "fonts" => {
-                    let rep = apply_format_fonts(&cached.pkg)?;
+                    let rep =
+                        apply_format_fonts_with_predecoded(&cached.pkg, Some(&cached.doc_xml))?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
@@ -4442,7 +4474,12 @@ fn dispatch_tool_with_opts(
                 let scope = parse_mcp_scope_query(args)?;
                 let range = opt_str(args, "range");
                 let cached = doc_cache.get_or_load(&file)?;
-                let mut entries = list_math_entries_with_scope(&cached.pkg, part, &scope)?;
+                let mut entries = list_math_entries_with_scope_predecoded(
+                    &cached.pkg,
+                    part,
+                    &scope,
+                    Some((&cached.doc_xml, &cached.doc_index)),
+                )?;
                 if let Some(r) = range {
                     let part_path = resolve_part_path(part);
                     let mut owned_idx = None;
@@ -4585,9 +4622,10 @@ fn dispatch_tool_with_opts(
                 match tpl_action {
                     "inspect" => {
                         let cached = doc_cache.get_or_load(&input)?;
-                        let rep = apply_template_inspect(
+                        let rep = apply_template_inspect_with_predecoded(
                             &cached.pkg,
                             opt_bool(args, "include_sdt", false),
+                            Some(&cached.doc_xml),
                         )?;
                         return serde_json::to_value(rep).map_err(|e| e.to_string());
                     }
@@ -6544,12 +6582,8 @@ fn dispatch_tool_with_opts(
             let action = opt_str(args, "action").unwrap_or("sync");
             match action {
                 "list" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-                    let entries = list_xrefs(&idx);
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let entries = list_xrefs(&cached.doc_index);
                     serde_json::to_value(entries).map_err(|e| e.to_string())
                 }
                 "sync" => {
@@ -6818,7 +6852,7 @@ fn dispatch_tool_with_opts(
         }
         "wordx_review_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let cached = doc_cache.get_or_load(&file)?;
             let author = opt_str(args, "author");
             let part = normalize_mcp_review_part(opt_str(args, "part"));
             if opt_bool(args, "summary", false) {
@@ -6830,10 +6864,12 @@ fn dispatch_tool_with_opts(
                         "unknown review summary format '{fmt}' (expected md|json)"
                     ));
                 }
-                let rep = match part {
-                    Some(p) => apply_review_summary_with_part(&pkg, author, Some(p))?,
-                    None => apply_review_summary(&pkg, author)?,
-                };
+                let rep = apply_review_summary_with_part_predecoded(
+                    &cached.pkg,
+                    author,
+                    part,
+                    Some(&cached.doc_xml),
+                )?;
                 let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
                 if (fmt == "md" || fmt == "markdown")
                     && let Some(obj) = val.as_object_mut()
@@ -6849,7 +6885,11 @@ fn dispatch_tool_with_opts(
                 let scope = parse_mcp_scope_query(args)?;
                 let range = opt_str(args, "range");
                 let (offset, limit, max_bytes) = parse_pagination_args(args);
-                let mut items = apply_review_list_with_part(&pkg, part)?;
+                let mut items = apply_review_list_with_part_predecoded(
+                    &cached.pkg,
+                    part,
+                    Some((&cached.doc_xml, &cached.doc_index)),
+                )?;
                 if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
                     items.retain(|i| i.author.trim().eq_ignore_ascii_case(a));
                 }
@@ -6861,17 +6901,27 @@ fn dispatch_tool_with_opts(
                         }
                         Some(p) => resolve_part_path(Some(p)),
                     };
-                    let part_xml = pkg
-                        .read_part_string(&target_part)
-                        .map_err(|e| e.to_string())?;
-                    let styles_xml = if pkg.has_part("word/styles.xml") {
-                        pkg.read_part_string("word/styles.xml").ok()
+                    let owned_part_xml: String;
+                    let owned_idx: DocumentIndex;
+                    let (part_xml, idx): (&str, &DocumentIndex) =
+                        if target_part == "word/document.xml" {
+                            (&cached.doc_xml, &cached.doc_index)
+                        } else {
+                            owned_part_xml = cached
+                                .pkg
+                                .read_part_string(&target_part)
+                                .map_err(|e| e.to_string())?;
+                            owned_idx =
+                                DocumentIndex::parse(&owned_part_xml).map_err(|e| e.to_string())?;
+                            (owned_part_xml.as_str(), &owned_idx)
+                        };
+                    let styles_xml = if cached.pkg.has_part("word/styles.xml") {
+                        cached.pkg.read_part_string("word/styles.xml").ok()
                     } else {
                         None
                     };
-                    let idx = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
                     let mut allowed_vec = scope
-                        .resolve(&part_xml, styles_xml.as_deref(), &idx)
+                        .resolve(part_xml, styles_xml.as_deref(), idx)
                         .map_err(|e| e.to_string())?;
                     if let Some(r) = range {
                         let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
@@ -7270,8 +7320,8 @@ fn dispatch_tool_with_opts(
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let inspect_only = opt_bool(args, "inspect_only", false);
             if inspect_only {
-                let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let rep = inspect_package_security_and_metadata(&pkg)?;
+                let cached = doc_cache.get_or_load(&input)?;
+                let rep = inspect_package_security_and_metadata(&cached.pkg)?;
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
             let mut ctx = McpMutationCtx::open_checked(
@@ -8872,13 +8922,13 @@ fn dispatch_tool_with_opts(
             };
             match action {
                 "list" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let charts = apply_chart_list(&pkg)?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let charts = apply_chart_list(&cached.pkg)?;
                     serde_json::to_value(charts).map_err(|e| e.to_string())
                 }
                 "inspect" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let info = apply_chart_inspect(&pkg, &index_str)?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let info = apply_chart_inspect(&cached.pkg, &index_str)?;
                     serde_json::to_value(info).map_err(|e| e.to_string())
                 }
                 "update_data" => {
@@ -23621,6 +23671,196 @@ mod tests {
         assert_eq!(
             indexes, 1,
             "part='all' after read must reuse cached DocumentIndex"
+        );
+    }
+
+    #[test]
+    fn mcp_read_handlers_reuse_predecoded_cache_across_all_modes() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_predecoded_cache_modes");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("warm_cache_fixture.docx");
+
+        // Build a synthetic package with heading, bookmark/REF, math, revision, template token, and chart.
+        create_doc_with_para(&doc_path, "Warm Cache", "Initial");
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:body>"#,
+            r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>"#,
+            r#"<w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="00000002">"#,
+            r#"<w:bookmarkStart w:id="0" w:name="sec_intro"/>"#,
+            r#"<w:r><w:t>Author {{author_name}} ref </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> REF sec_intro \h </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Introduction</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:bookmarkEnd w:id="0"/>"#,
+            r#"</w:p>"#,
+            r#"<w:p w14:paraId="00000003">"#,
+            r#"<w:r><w:t>Formula </w:t></w:r>"#,
+            r#"<m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath>"#,
+            r#"<w:ins w:id="1" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">"#,
+            r#"<w:r><w:t> revised</w:t></w:r></w:ins>"#,
+            r#"</w:p>"#,
+            r#"<w:sectPr/>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let chart_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+            r#"<c:chart><c:plotArea><c:barChart><c:ser>"#,
+            r#"<c:tx><c:v>Series 1</c:v></c:tx>"#,
+            r#"<c:val><c:numRef><c:numCache><c:ptCount val="2"/>"#,
+            r#"<c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>"#,
+            r#"</c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#,
+        );
+        pkg.set_part_string("word/document.xml", doc_xml);
+        pkg.set_part_string("word/charts/chart1.xml", chart_xml);
+        pkg.save_atomic(&doc_path, wordx_pkg::SaveOptions::default())
+            .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+
+        let warm_calls: Vec<(&str, Value)> = vec![
+            ("wordx_outline", json!({ "file": &doc_s })),
+            ("wordx_stats", json!({ "file": &doc_s })),
+            (
+                "wordx_read",
+                json!({ "file": &doc_s, "template_inspect": true }),
+            ),
+            (
+                "wordx_edit_replace_text",
+                json!({ "file": &doc_s, "template_action": "inspect" }),
+            ),
+            ("wordx_lint", json!({ "file": &doc_s })),
+            ("wordx_lint", json!({ "file": &doc_s, "range": "0..3" })),
+            ("wordx_cite_list", json!({ "file": &doc_s })),
+            ("wordx_cite_audit", json!({ "file": &doc_s })),
+            (
+                "wordx_format_inspect",
+                json!({ "file": &doc_s, "action": "fonts" }),
+            ),
+            (
+                "wordx_math_render",
+                json!({ "file": &doc_s, "action": "list", "range": "0..3" }),
+            ),
+            (
+                "wordx_xref_sync",
+                json!({ "file": &doc_s, "action": "list" }),
+            ),
+            ("wordx_review_list", json!({ "file": &doc_s })),
+            (
+                "wordx_review_list",
+                json!({ "file": &doc_s, "summary": true }),
+            ),
+            (
+                "wordx_review_list",
+                json!({ "file": &doc_s, "range": "0..3" }),
+            ),
+            (
+                "wordx_sanitize",
+                json!({ "file": &doc_s, "inspect_only": true }),
+            ),
+            ("wordx_chart", json!({ "file": &doc_s, "action": "list" })),
+            (
+                "wordx_chart",
+                json!({ "file": &doc_s, "action": "inspect", "index": 0 }),
+            ),
+        ];
+
+        // 1. Single run_mcp_server session: warm with wordx_inspect, then invoke all modes.
+        crate::commands::reset_counted_io();
+        let mut reqs = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &doc_s } }
+            })
+        );
+        for (idx, (name, args)) in warm_calls.iter().enumerate() {
+            reqs.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 2,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                })
+            ));
+        }
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let resps: Vec<Value> = out_str
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), warm_calls.len() + 1);
+        for resp in &resps {
+            assert!(
+                resp.get("error").is_none(),
+                "unexpected JSON-RPC error: {resp}"
+            );
+            assert_ne!(
+                resp["result"]["isError"], true,
+                "unexpected tool error: {resp}"
+            );
+        }
+        let (opens, indexes) = crate::commands::counted_io_counts();
+        assert_eq!(
+            (opens, indexes),
+            (1, 1),
+            "all warm MCP read handlers must reuse cached DocxPackage and DocumentIndex"
+        );
+        assert_eq!(
+            crate::commands::part_xml_parse_count("word/document.xml"),
+            1,
+            "word/document.xml must be parsed exactly once across all warm MCP read handlers"
+        );
+
+        // 2. Direct dispatch_tool verification: McpDocCache::cache_stats().hits increments on every warm call.
+        crate::commands::reset_counted_io();
+        let mut doc_cache = McpDocCache::new();
+        dispatch_tool(
+            "wordx_inspect",
+            &json!({ "file": &doc_s }),
+            &sandbox,
+            &cfg,
+            &mut doc_cache,
+        )
+        .unwrap();
+        assert_eq!(doc_cache.cache_stats().misses, 1);
+        assert_eq!(doc_cache.cache_stats().hits, 0);
+
+        for (step, (name, args)) in warm_calls.iter().enumerate() {
+            let expected_hits = step + 1;
+            dispatch_tool(name, args, &sandbox, &cfg, &mut doc_cache)
+                .unwrap_or_else(|e| panic!("{name} failed with args {args}: {e}"));
+            let st = doc_cache.cache_stats();
+            assert_eq!(
+                st.hits, expected_hits,
+                "{name} with args {args} did not record an McpDocCache hit"
+            );
+            assert_eq!(
+                st.misses, 1,
+                "{name} with args {args} unexpectedly triggered a cache miss"
+            );
+        }
+        assert_eq!(crate::commands::counted_io_counts(), (1, 1));
+        assert_eq!(
+            crate::commands::part_xml_parse_count("word/document.xml"),
+            1
         );
     }
 

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -95,27 +96,59 @@ fn read_review_parts_owned(
     pkg: &DocxPackage,
     part_filter: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
+    Ok(read_review_parts_with_predecoded(pkg, part_filter, None)?
+        .into_iter()
+        .map(|(name, xml)| (name, xml.into_owned()))
+        .collect())
+}
+
+fn read_review_parts_with_predecoded<'a>(
+    pkg: &DocxPackage,
+    part_filter: Option<&str>,
+    predecoded_doc_xml: Option<&'a str>,
+) -> Result<Vec<(String, Cow<'a, str>)>, String> {
     let part_names = collect_review_part_names(pkg, part_filter)?;
-    let refs: Vec<&str> = part_names.iter().map(String::as_str).collect();
-    let batch = pkg
-        .read_parts_batch_strings(&refs)
-        .map_err(|e| e.to_string())?;
+    let refs: Vec<&str> = part_names
+        .iter()
+        .map(String::as_str)
+        .filter(|&n| !(predecoded_doc_xml.is_some() && n == "word/document.xml"))
+        .collect();
+    let mut batch = if refs.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&refs)
+            .map_err(|e| e.to_string())?
+    };
     let mut out = Vec::with_capacity(part_names.len());
     for name in part_names {
+        if name == "word/document.xml"
+            && let Some(doc_xml) = predecoded_doc_xml
+        {
+            out.push((name, Cow::Borrowed(doc_xml)));
+            continue;
+        }
         let xml = batch
-            .get(&name)
-            .cloned()
+            .remove(&name)
             .ok_or_else(|| format!("missing OOXML part: {name}"))?;
-        out.push((name, xml));
+        out.push((name, Cow::Owned(xml)));
     }
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn apply_review_list_with_part(
     pkg: &DocxPackage,
     part: Option<&str>,
 ) -> Result<Vec<RevisionEntry>, String> {
-    apply_review_list_with_scope(pkg, part, &ScopeQuery::default())
+    apply_review_list_with_scope_predecoded(pkg, part, &ScopeQuery::default(), None)
+}
+
+pub fn apply_review_list_with_part_predecoded(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    predecoded_doc: Option<(&str, &DocumentIndex)>,
+) -> Result<Vec<RevisionEntry>, String> {
+    apply_review_list_with_scope_predecoded(pkg, part, &ScopeQuery::default(), predecoded_doc)
 }
 
 pub fn apply_review_list_with_scope(
@@ -123,10 +156,21 @@ pub fn apply_review_list_with_scope(
     part: Option<&str>,
     scope: &ScopeQuery,
 ) -> Result<Vec<RevisionEntry>, String> {
-    let owned = read_review_parts_owned(pkg, part)?;
+    apply_review_list_with_scope_predecoded(pkg, part, scope, None)
+}
+
+pub fn apply_review_list_with_scope_predecoded(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+    scope: &ScopeQuery,
+    predecoded_doc: Option<(&str, &DocumentIndex)>,
+) -> Result<Vec<RevisionEntry>, String> {
+    let predecoded_doc_xml = predecoded_doc.map(|(xml, _)| xml);
+    let predecoded_doc_idx = predecoded_doc.map(|(_, idx)| idx);
+    let owned = read_review_parts_with_predecoded(pkg, part, predecoded_doc_xml)?;
     let refs: Vec<(&str, &str)> = owned
         .iter()
-        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .map(|(n, x)| (n.as_str(), x.as_ref()))
         .collect();
     let mut items = list_revisions_in_parts(&refs).map_err(|e| e.to_string())?;
     if !scope.is_empty() {
@@ -139,10 +183,23 @@ pub fn apply_review_list_with_scope(
             .map(str::trim)
             .is_some_and(|p| p.eq_ignore_ascii_case("all") || p == "*");
         if owned.len() == 1 {
-            let target_xml = owned[0].1.as_str();
-            let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
+            let target_part = owned[0].0.as_str();
+            let target_xml = owned[0].1.as_ref();
+            let owned_idx: DocumentIndex;
+            let idx = if target_part == "word/document.xml"
+                && let Some(cached_idx) = predecoded_doc_idx
+            {
+                cached_idx
+            } else {
+                owned_idx = if target_part == "word/document.xml" {
+                    crate::commands::parse_doc_index_counted(target_xml)?
+                } else {
+                    DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?
+                };
+                &owned_idx
+            };
             let allowed: BTreeSet<usize> = scope
-                .resolve(target_xml, styles_xml.as_deref(), &idx)
+                .resolve(target_xml, styles_xml.as_deref(), idx)
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .collect();
@@ -153,8 +210,20 @@ pub fn apply_review_list_with_scope(
             let mut any_resolved = false;
             let mut first_err: Option<String> = None;
             for (part_name, part_xml) in &owned {
-                let idx = DocumentIndex::parse(part_xml).map_err(|e| e.to_string())?;
-                match scope.resolve(part_xml, styles_xml.as_deref(), &idx) {
+                let owned_idx: DocumentIndex;
+                let idx = if part_name == "word/document.xml"
+                    && let Some(cached_idx) = predecoded_doc_idx
+                {
+                    cached_idx
+                } else {
+                    owned_idx = if part_name == "word/document.xml" {
+                        crate::commands::parse_doc_index_counted(part_xml.as_ref())?
+                    } else {
+                        DocumentIndex::parse(part_xml.as_ref()).map_err(|e| e.to_string())?
+                    };
+                    &owned_idx
+                };
+                match scope.resolve(part_xml.as_ref(), styles_xml.as_deref(), idx) {
                     Ok(indices) => {
                         any_resolved = true;
                         allowed_by_part.insert(part_name.clone(), indices.into_iter().collect());
@@ -179,11 +248,18 @@ pub fn apply_review_list_with_scope(
             let (target_part, target_xml) = owned
                 .iter()
                 .find(|(n, _)| n == "word/document.xml")
-                .map(|(n, x)| (n.as_str(), x.as_str()))
+                .map(|(n, x)| (n.as_str(), x.as_ref()))
                 .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-            let idx = DocumentIndex::parse(target_xml).map_err(|e| e.to_string())?;
+            let owned_idx: DocumentIndex;
+            let idx = match predecoded_doc_idx {
+                Some(cached_idx) => cached_idx,
+                None => {
+                    owned_idx = crate::commands::parse_doc_index_counted(target_xml)?;
+                    &owned_idx
+                }
+            };
             let allowed: BTreeSet<usize> = scope
-                .resolve(target_xml, styles_xml.as_deref(), &idx)
+                .resolve(target_xml, styles_xml.as_deref(), idx)
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .collect();
@@ -749,22 +825,24 @@ pub fn cmd_comments_export(
     Ok(())
 }
 
-pub fn apply_review_summary(
-    pkg: &DocxPackage,
-    author: Option<&str>,
-) -> Result<RevisionSummaryReport, String> {
-    apply_review_summary_with_part(pkg, author, None)
-}
-
 pub fn apply_review_summary_with_part(
     pkg: &DocxPackage,
     author: Option<&str>,
     part: Option<&str>,
 ) -> Result<RevisionSummaryReport, String> {
-    let owned = read_review_parts_owned(pkg, part)?;
+    apply_review_summary_with_part_predecoded(pkg, author, part, None)
+}
+
+pub fn apply_review_summary_with_part_predecoded(
+    pkg: &DocxPackage,
+    author: Option<&str>,
+    part: Option<&str>,
+    predecoded_doc_xml: Option<&str>,
+) -> Result<RevisionSummaryReport, String> {
+    let owned = read_review_parts_with_predecoded(pkg, part, predecoded_doc_xml)?;
     let refs: Vec<(&str, &str)> = owned
         .iter()
-        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .map(|(n, x)| (n.as_str(), x.as_ref()))
         .collect();
     summarize_revisions_in_parts(&refs, author).map_err(|e| e.to_string())
 }
