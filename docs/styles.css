@@ -390,9 +390,15 @@ pre {
   background: var(--bg-raised);
 }
 
-.seg-btn.is-active {
-  background: var(--bg-sunken);
-  color: var(--ink-strong);
+.seg-btn.is-active,
+.seg-btn[aria-pressed="true"] {
+  background: var(--invert-bg);
+  color: var(--invert-fg);
+}
+
+.seg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .tool-btn {
@@ -1933,6 +1939,7 @@ html[data-ruler-scrub="on"] {
     animation: none !important;
   }
 
+  .seg-btn,
   .nav-toggle__bars span,
   .odo-strip,
   .ruler-anchor,
@@ -1940,6 +1947,20 @@ html[data-ruler-scrub="on"] {
   .invert-block,
   .stage-status {
     transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .seg-btn.is-active,
+  .seg-btn[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .seg-btn.is-active:focus-visible,
+  .seg-btn[aria-pressed="true"]:focus-visible {
+    outline-color: HighlightText;
   }
 }
 
