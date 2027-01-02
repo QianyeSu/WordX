@@ -125,7 +125,7 @@ wordx setup --client antigravity --dry-run --json
 wordx setup --client claude-desktop --skip-skill
 ```
 
-Supported sandbox and session flags (`--allow-dir` or split `--allow-read-dir` / `--allow-write-dir` roots, `--read-only` to disable mutating tools, `--author` for the session Track Changes/comment author, `--toolset` to scope capabilities, `--no-overwrite` to forbid in-place overwrites, and `--untrusted-fence` to isolate document text) are forwarded directly into `mcpServers.wordx.args`. Use `--config-path` or `--skill-dir` to override default OS paths.
+Supported sandbox and session flags (`--allow-dir` or split `--allow-read-dir` / `--allow-write-dir` roots, `--read-only` to disable mutating tools, `--author` for the session Track Changes/comment author, `--toolset` to scope capabilities, `--no-overwrite` to forbid in-place overwrites, and `--untrusted-fence` to isolate document text) are forwarded directly into `mcpServers.wordx.args`. Existing configs are patched non-destructively (preserving unrelated servers, key order, formatting, and symlinked config targets), a single rolling `*.backup_session.*` backup is written before replacing any existing file (bypassable with `--no-backup`), `--dry-run` previews a unified diff without touching disk, and replacing a different existing `mcpServers.wordx` entry or user-edited `SKILL.md` requires `--force`. Use `--config-path` or `--skill-dir` to override default OS paths.
 
 <details>
 <summary><strong>Manual MCP JSON configuration (fallback reference)</strong></summary>

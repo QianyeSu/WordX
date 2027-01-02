@@ -1057,6 +1057,9 @@ enum Commands {
         /// Skip installing the bundled `SKILL.md` agent skill
         #[arg(long)]
         skip_skill: bool,
+        /// Overwrite a different existing `mcpServers.wordx` entry or user-edited `SKILL.md`
+        #[arg(long)]
+        force: bool,
         /// Preview target paths and config changes without writing to disk
         #[arg(long)]
         dry_run: bool,
@@ -8236,6 +8239,7 @@ fn run_main() -> u8 {
             config_path,
             skill_dir,
             skip_skill,
+            force,
             dry_run,
             json,
             allow_dirs,
@@ -8251,6 +8255,8 @@ fn run_main() -> u8 {
             config_path,
             skill_dir,
             skip_skill,
+            force,
+            no_backup: cli.no_backup,
             dry_run,
             json,
             allow_dirs,
@@ -8482,6 +8488,7 @@ mod tests {
             .spawn(|| {
                 let cli = Cli::try_parse_from([
                     "wordx",
+                    "--no-backup",
                     "setup",
                     "--client",
                     "claude-code",
@@ -8490,6 +8497,7 @@ mod tests {
                     "--skill-dir",
                     "custom/skills/wordx",
                     "--skip-skill",
+                    "--force",
                     "--dry-run",
                     "--json",
                     "--allow-dir",
@@ -8507,12 +8515,14 @@ mod tests {
                     "--no-overwrite",
                 ])
                 .unwrap();
+                assert!(cli.no_backup);
                 match cli.command {
                     Commands::Setup {
                         client,
                         config_path,
                         skill_dir,
                         skip_skill,
+                        force,
                         dry_run,
                         json,
                         allow_dirs,
@@ -8528,6 +8538,7 @@ mod tests {
                         assert_eq!(config_path, Some(PathBuf::from("custom/mcp.json")));
                         assert_eq!(skill_dir, Some(PathBuf::from("custom/skills/wordx")));
                         assert!(skip_skill);
+                        assert!(force);
                         assert!(dry_run);
                         assert!(json);
                         assert_eq!(allow_dirs, vec![PathBuf::from("workspace")]);
@@ -8549,16 +8560,19 @@ mod tests {
                     ("claude-desktop", setup_cmds::SetupClient::ClaudeDesktop),
                 ] {
                     let parsed = Cli::try_parse_from(["wordx", "setup", "--client", arg]).unwrap();
+                    assert!(!parsed.no_backup);
                     match parsed.command {
                         Commands::Setup {
                             client,
                             skip_skill,
+                            force,
                             dry_run,
                             json,
                             ..
                         } => {
                             assert_eq!(client, expected);
                             assert!(!skip_skill);
+                            assert!(!force);
                             assert!(!dry_run);
                             assert!(!json);
                         }
