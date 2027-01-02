@@ -9,6 +9,7 @@ mod format_cmds;
 mod mcp;
 mod output;
 mod review_cmds;
+mod setup_cmds;
 mod table_cmds;
 
 use std::path::PathBuf;
@@ -1035,6 +1036,54 @@ enum Commands {
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
         /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable; defaults to current dir if no root flags are given)
+        #[arg(long = "allow-dir")]
+        allow_dirs: Vec<PathBuf>,
+        /// Read-only sandbox directory root(s) allowed for MCP file reads (repeatable)
+        #[arg(long = "allow-read-dir")]
+        allow_read_dirs: Vec<PathBuf>,
+        /// Writable sandbox directory root(s) allowed for MCP file writes (repeatable)
+        #[arg(long = "allow-write-dir")]
+        allow_write_dirs: Vec<PathBuf>,
+        /// Disable all mutating MCP tools (allow read/inspect/validate/lint only)
+        #[arg(long)]
+        read_only: bool,
+        /// Default Track Changes / comment author name for this MCP session
+        #[arg(long)]
+        author: Option<String>,
+        /// Comma-separated MCP toolsets to expose (`core`, `cite`, `xref`, `review`, `layout`, `all`)
+        #[arg(long = "toolset", value_delimiter = ',')]
+        toolsets: Vec<String>,
+        /// Wrap document-derived text in untrusted-content delimiter fences in MCP responses
+        #[arg(long)]
+        untrusted_fence: bool,
+        /// Disallow overwriting input files in place (require explicit `output` path)
+        #[arg(long)]
+        no_overwrite: bool,
+    },
+    /// Register the wordx MCP server in a supported client config and install the bundled agent SKILL.md
+    Setup {
+        /// Target MCP client (`claude-code`, `cursor`, `antigravity`, or `claude-desktop`)
+        #[arg(long, value_enum)]
+        client: setup_cmds::SetupClient,
+        /// Override target MCP client JSON config path
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+        /// Override directory where `SKILL.md` is installed
+        #[arg(long)]
+        skill_dir: Option<PathBuf>,
+        /// Skip installing the bundled `SKILL.md` agent skill
+        #[arg(long)]
+        skip_skill: bool,
+        /// Overwrite a different existing `mcpServers.wordx` entry or user-edited `SKILL.md`
+        #[arg(long)]
+        force: bool,
+        /// Preview target paths and config changes without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable)
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
         /// Read-only sandbox directory root(s) allowed for MCP file reads (repeatable)
@@ -8268,6 +8317,40 @@ fn run_main() -> u8 {
             no_overwrite,
             &cfg,
         ),
+        Commands::Setup {
+            client,
+            config_path,
+            skill_dir,
+            skip_skill,
+            force,
+            dry_run,
+            json,
+            allow_dirs,
+            allow_read_dirs,
+            allow_write_dirs,
+            read_only,
+            author,
+            toolsets,
+            untrusted_fence,
+            no_overwrite,
+        } => setup_cmds::cmd_setup(setup_cmds::SetupOptions {
+            client,
+            config_path,
+            skill_dir,
+            skip_skill,
+            force,
+            no_backup: cli.no_backup,
+            dry_run,
+            json,
+            allow_dirs,
+            allow_read_dirs,
+            allow_write_dirs,
+            read_only,
+            author,
+            toolsets,
+            untrusted_fence,
+            no_overwrite,
+        }),
     };
 
     finish_cli_result(result.map_err(|err| (classify_error_exit_code(&err), err)))
@@ -8528,6 +8611,110 @@ mod tests {
                         ..
                     }
                 ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn setup_cli_parses_client_overrides_and_mcp_sandbox_flags() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "--no-backup",
+                    "setup",
+                    "--client",
+                    "claude-code",
+                    "--config-path",
+                    "custom/mcp.json",
+                    "--skill-dir",
+                    "custom/skills/wordx",
+                    "--skip-skill",
+                    "--force",
+                    "--dry-run",
+                    "--json",
+                    "--allow-dir",
+                    "workspace",
+                    "--allow-read-dir",
+                    "refs",
+                    "--allow-write-dir",
+                    "out",
+                    "--read-only",
+                    "--author",
+                    "Review Bot",
+                    "--toolset",
+                    "core,cite",
+                    "--untrusted-fence",
+                    "--no-overwrite",
+                ])
+                .unwrap();
+                assert!(cli.no_backup);
+                match cli.command {
+                    Commands::Setup {
+                        client,
+                        config_path,
+                        skill_dir,
+                        skip_skill,
+                        force,
+                        dry_run,
+                        json,
+                        allow_dirs,
+                        allow_read_dirs,
+                        allow_write_dirs,
+                        read_only,
+                        author,
+                        toolsets,
+                        untrusted_fence,
+                        no_overwrite,
+                    } => {
+                        assert_eq!(client, setup_cmds::SetupClient::ClaudeCode);
+                        assert_eq!(config_path, Some(PathBuf::from("custom/mcp.json")));
+                        assert_eq!(skill_dir, Some(PathBuf::from("custom/skills/wordx")));
+                        assert!(skip_skill);
+                        assert!(force);
+                        assert!(dry_run);
+                        assert!(json);
+                        assert_eq!(allow_dirs, vec![PathBuf::from("workspace")]);
+                        assert_eq!(allow_read_dirs, vec![PathBuf::from("refs")]);
+                        assert_eq!(allow_write_dirs, vec![PathBuf::from("out")]);
+                        assert!(read_only);
+                        assert_eq!(author.as_deref(), Some("Review Bot"));
+                        assert_eq!(toolsets, vec!["core".to_string(), "cite".to_string()]);
+                        assert!(untrusted_fence);
+                        assert!(no_overwrite);
+                    }
+                    _ => panic!("expected Commands::Setup"),
+                }
+
+                for (arg, expected) in [
+                    ("claude-code", setup_cmds::SetupClient::ClaudeCode),
+                    ("cursor", setup_cmds::SetupClient::Cursor),
+                    ("antigravity", setup_cmds::SetupClient::Antigravity),
+                    ("claude-desktop", setup_cmds::SetupClient::ClaudeDesktop),
+                ] {
+                    let parsed = Cli::try_parse_from(["wordx", "setup", "--client", arg]).unwrap();
+                    assert!(!parsed.no_backup);
+                    match parsed.command {
+                        Commands::Setup {
+                            client,
+                            skip_skill,
+                            force,
+                            dry_run,
+                            json,
+                            ..
+                        } => {
+                            assert_eq!(client, expected);
+                            assert!(!skip_skill);
+                            assert!(!force);
+                            assert!(!dry_run);
+                            assert!(!json);
+                        }
+                        _ => panic!("expected Commands::Setup"),
+                    }
+                }
             })
             .unwrap()
             .join()
