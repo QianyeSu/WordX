@@ -994,6 +994,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                     by_para.entry(p).or_default().push(zf_idx);
                 }
             }
+            if by_para.is_empty() {
+                continue;
+            }
+            let field_span_index = FieldSpanIndex::build(&part.index.fields);
             for (_para, mut indices) in by_para {
                 indices.sort_by_key(|&i| part.zotero_fields[i].field.full_span.start);
                 let mut i = 0usize;
@@ -1007,10 +1011,8 @@ pub fn merge_zotero_citation_fields_in_parts(
                         let prev_f = &part.zotero_fields[last_run_idx].field;
                         let next_f = &part.zotero_fields[indices[j]].field;
                         // Ensure no non-Zotero field sits between prev_f and next_f.
-                        let interleaved_other_field = part.index.fields.iter().any(|f| {
-                            f.full_span.start >= prev_f.full_span.end
-                                && f.full_span.end <= next_f.full_span.start
-                        });
+                        let interleaved_other_field = field_span_index
+                            .has_field_within(prev_f.full_span.end, next_f.full_span.start);
                         if interleaved_other_field {
                             break;
                         }
@@ -1075,6 +1077,7 @@ pub fn merge_zotero_citation_fields_in_parts(
                 absorbed_field_set.insert(part.zotero_fields[pos].field.index);
             }
         }
+        let bref_index = BrefFieldIndex::build(&part.index, &absorbed_field_set);
         let mut occupied_spans: Vec<ByteSpan> = Vec::new();
         let mut extra_bm_deletes: Vec<ByteSpan> = Vec::new();
 
@@ -1130,12 +1133,8 @@ pub fn merge_zotero_citation_fields_in_parts(
                 } else {
                     next.field.full_span.start
                 };
-                let (surviving_bref_ids, removed_bref_ids, _) = collect_exclusive_field_brefs(
-                    &part.index,
-                    &next.field,
-                    &absorbed_field_set,
-                    &mut extra_bm_deletes,
-                );
+                let (surviving_bref_ids, removed_bref_ids, _) =
+                    bref_index.collect_for_field(&next.field, &mut extra_bm_deletes);
                 let (before_m, after_m) = extract_field_markers(
                     next.field.full_span.slice(&part.xml),
                     true,
@@ -1212,28 +1211,20 @@ pub fn merge_zotero_citation_fields_in_parts(
         }
     }
 
+    let post_sync_indices: HashMap<&str, PostSyncCitationIndex<'_>> = final_indices
+        .iter()
+        .map(|(part_name, idx)| (part_name.as_str(), PostSyncCitationIndex::build(idx)))
+        .collect();
+
     let groups_out: Vec<CiteMergedGroup> = pending_meta
         .into_iter()
         .map(|m| {
-            let display_text = final_indices
-                .get(&m.part_name)
-                .and_then(|idx| {
-                    idx.fields.iter().find(|f| {
-                        if let Some(ref target_cid) = m.target_citation_id {
-                            extract_zotero_json_slice(&f.instr_text)
-                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                                .and_then(|v| {
-                                    v.get("citationID")
-                                        .and_then(|c| c.as_str())
-                                        .map(|s| s == target_cid)
-                                })
-                                .unwrap_or(false)
-                        } else {
-                            f.index == m.target_field_index
-                        }
-                    })
+            let display_text = post_sync_indices
+                .get(m.part_name.as_str())
+                .map(|idx| {
+                    idx.resolve_display_text(m.target_citation_id.as_deref(), m.target_field_index)
+                        .to_string()
                 })
-                .map(|f| f.display_text.clone())
                 .unwrap_or_default();
 
             CiteMergedGroup {
@@ -5162,50 +5153,195 @@ fn spans_overlap_bytes(a: ByteSpan, b: ByteSpan) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn collect_exclusive_field_brefs(
-    idx: &DocumentIndex,
-    field: &wordx_span::FieldSpan,
-    removed_field_indices: &HashSet<usize>,
-    extra_bm_deletes: &mut Vec<ByteSpan>,
-) -> (HashSet<String>, HashSet<String>, usize) {
-    let mut surviving_bref_ids: HashSet<String> = HashSet::new();
-    let mut removed_bref_ids: HashSet<String> = HashSet::new();
-    let mut removed_count = 0usize;
-    for bm in &idx.bookmarks {
-        if !bm.name.starts_with("ZOTERO_BREF_") {
-            continue;
+#[derive(Deserialize)]
+struct CitationIdOnly {
+    #[serde(rename = "citationID", default)]
+    citation_id: Option<String>,
+}
+
+/// Per-part lookup index for resolving post-sync display text by `citationID` or field index
+/// in `O(F + G)` instead of rescanning and reparsing every field payload per merged group.
+struct PostSyncCitationIndex<'a> {
+    by_citation_id: HashMap<String, &'a str>,
+    by_field_index: HashMap<usize, &'a str>,
+}
+
+impl<'a> PostSyncCitationIndex<'a> {
+    fn build(idx: &'a DocumentIndex) -> Self {
+        let mut by_citation_id = HashMap::new();
+        let mut by_field_index = HashMap::with_capacity(idx.fields.len());
+        for f in &idx.fields {
+            by_field_index
+                .entry(f.index)
+                .or_insert(f.display_text.as_str());
+            if let Some(cid) = extract_zotero_json_slice(&f.instr_text)
+                .and_then(|s| serde_json::from_str::<CitationIdOnly>(s).ok())
+                .and_then(|c| c.citation_id)
+            {
+                by_citation_id.entry(cid).or_insert(f.display_text.as_str());
+            }
         }
-        let bm_start = bm.start_span.start;
-        let bm_end = bm.end_span.map(|e| e.end).unwrap_or(bm.start_span.end);
-        let bm_extent = ByteSpan {
-            start: bm_start,
-            end: bm_end,
-        };
-        if bm_start > field.full_span.end || bm_end < field.full_span.start {
-            continue;
-        }
-        let touches_surviving_field = idx.fields.iter().any(|other| {
-            other.index != field.index
-                && !removed_field_indices.contains(&other.index)
-                && spans_overlap_bytes(bm_extent, other.full_span)
-        });
-        if touches_surviving_field {
-            surviving_bref_ids.insert(bm.id.clone());
-            continue;
-        }
-        removed_bref_ids.insert(bm.id.clone());
-        removed_count += 1;
-        if bm.start_span.end <= field.full_span.start || bm.start_span.start >= field.full_span.end
-        {
-            extra_bm_deletes.push(bm.start_span);
-        }
-        if let Some(end_sp) = bm.end_span
-            && (end_sp.end <= field.full_span.start || end_sp.start >= field.full_span.end)
-        {
-            extra_bm_deletes.push(end_sp);
+        Self {
+            by_citation_id,
+            by_field_index,
         }
     }
-    (surviving_bref_ids, removed_bref_ids, removed_count)
+
+    fn resolve_display_text(
+        &self,
+        target_citation_id: Option<&str>,
+        target_field_index: usize,
+    ) -> &str {
+        if let Some(cid) = target_citation_id {
+            self.by_citation_id.get(cid).copied().unwrap_or("")
+        } else {
+            self.by_field_index
+                .get(&target_field_index)
+                .copied()
+                .unwrap_or("")
+        }
+    }
+}
+
+/// Per-part sorted field-span index supporting `O(log F)` checks for whether any field
+/// lies completely inside `[gap_start, gap_end]`.
+struct FieldSpanIndex {
+    spans: Vec<(usize, usize)>,
+    suffix_min_end: Vec<usize>,
+}
+
+impl FieldSpanIndex {
+    fn build(fields: &[wordx_span::FieldSpan]) -> Self {
+        let mut spans: Vec<(usize, usize)> = fields
+            .iter()
+            .map(|f| (f.full_span.start, f.full_span.end))
+            .collect();
+        spans.sort_unstable();
+        let mut suffix_min_end = vec![0usize; spans.len()];
+        let mut running_min = usize::MAX;
+        for i in (0..spans.len()).rev() {
+            running_min = running_min.min(spans[i].1);
+            suffix_min_end[i] = running_min;
+        }
+        Self {
+            spans,
+            suffix_min_end,
+        }
+    }
+
+    fn has_field_within(&self, gap_start: usize, gap_end: usize) -> bool {
+        let k = self.spans.partition_point(|&(start, _)| start < gap_start);
+        k < self.spans.len() && self.suffix_min_end[k] <= gap_end
+    }
+}
+
+struct BrefEntry<'a> {
+    id: &'a str,
+    bm_start: usize,
+    bm_end: usize,
+    start_span: ByteSpan,
+    end_span: Option<ByteSpan>,
+    touches_surviving_field: bool,
+}
+
+/// Per-part interval index over `ZOTERO_BREF_*` bookmarks and surviving fields,
+/// replacing repeated `O(B + F)` linear scans per removed or absorbed citation field.
+struct BrefFieldIndex<'a> {
+    entries: Vec<BrefEntry<'a>>,
+    prefix_max_end: Vec<usize>,
+}
+
+impl<'a> BrefFieldIndex<'a> {
+    fn build(idx: &'a DocumentIndex, removed_field_indices: &HashSet<usize>) -> Self {
+        let mut surviving_fields: Vec<(usize, usize)> = idx
+            .fields
+            .iter()
+            .filter(|f| !removed_field_indices.contains(&f.index))
+            .map(|f| (f.full_span.start, f.full_span.end))
+            .collect();
+        surviving_fields.sort_unstable();
+        let mut surviving_prefix_max_end = Vec::with_capacity(surviving_fields.len());
+        let mut max_end = 0usize;
+        for &(_, end) in &surviving_fields {
+            max_end = max_end.max(end);
+            surviving_prefix_max_end.push(max_end);
+        }
+
+        let overlaps_surviving = |bm_start: usize, bm_end: usize| -> bool {
+            let count = surviving_fields.partition_point(|&(s, _)| s < bm_end);
+            count > 0 && surviving_prefix_max_end[count - 1] > bm_start
+        };
+
+        let mut entries: Vec<BrefEntry<'a>> = idx
+            .bookmarks
+            .iter()
+            .filter(|bm| bm.name.starts_with("ZOTERO_BREF_"))
+            .map(|bm| {
+                let bm_start = bm.start_span.start;
+                let bm_end = bm.end_span.map(|e| e.end).unwrap_or(bm.start_span.end);
+                let touches_surviving_field = overlaps_surviving(bm_start, bm_end);
+                BrefEntry {
+                    id: bm.id.as_str(),
+                    bm_start,
+                    bm_end,
+                    start_span: bm.start_span,
+                    end_span: bm.end_span,
+                    touches_surviving_field,
+                }
+            })
+            .collect();
+        entries.sort_unstable_by_key(|e| (e.bm_start, e.bm_end));
+
+        let mut prefix_max_end = Vec::with_capacity(entries.len());
+        let mut bm_max_end = 0usize;
+        for entry in &entries {
+            bm_max_end = bm_max_end.max(entry.bm_end);
+            prefix_max_end.push(bm_max_end);
+        }
+
+        Self {
+            entries,
+            prefix_max_end,
+        }
+    }
+
+    fn collect_for_field(
+        &self,
+        field: &wordx_span::FieldSpan,
+        extra_bm_deletes: &mut Vec<ByteSpan>,
+    ) -> (HashSet<String>, HashSet<String>, usize) {
+        let mut surviving_bref_ids: HashSet<String> = HashSet::new();
+        let mut removed_bref_ids: HashSet<String> = HashSet::new();
+        let mut removed_count = 0usize;
+
+        let hi = self
+            .entries
+            .partition_point(|e| e.bm_start <= field.full_span.end);
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m < field.full_span.start);
+
+        for entry in &self.entries[lo..hi] {
+            if entry.bm_end < field.full_span.start {
+                continue;
+            }
+            if entry.touches_surviving_field {
+                surviving_bref_ids.insert(entry.id.to_string());
+                continue;
+            }
+            removed_bref_ids.insert(entry.id.to_string());
+            removed_count += 1;
+            if entry.start_span.end <= field.full_span.start
+                || entry.start_span.start >= field.full_span.end
+            {
+                extra_bm_deletes.push(entry.start_span);
+            }
+            if let Some(end_sp) = entry.end_span
+                && (end_sp.end <= field.full_span.start || end_sp.start >= field.full_span.end)
+            {
+                extra_bm_deletes.push(end_sp);
+            }
+        }
+        (surviving_bref_ids, removed_bref_ids, removed_count)
+    }
 }
 
 fn apply_extra_bookmark_deletes(
@@ -5213,15 +5349,39 @@ fn apply_extra_bookmark_deletes(
     occupied_spans: &mut Vec<ByteSpan>,
     patches: &mut PatchSet,
 ) {
-    extra_bm_deletes.sort_by_key(|s| (s.start, s.end));
+    if extra_bm_deletes.is_empty() {
+        return;
+    }
+    extra_bm_deletes.sort_unstable_by_key(|s| (s.start, s.end));
     extra_bm_deletes.dedup();
-    for bm_sp in extra_bm_deletes {
-        if !occupied_spans
-            .iter()
-            .any(|o| spans_overlap_bytes(*o, bm_sp))
+
+    occupied_spans.sort_unstable_by_key(|s| (s.start, s.end));
+    let mut merged: Vec<ByteSpan> = Vec::with_capacity(occupied_spans.len());
+    for &sp in occupied_spans.iter() {
+        if let Some(last) = merged.last_mut()
+            && sp.start < last.end
         {
+            last.end = last.end.max(sp.end);
+        } else {
+            merged.push(sp);
+        }
+    }
+
+    let mut occ_idx = 0usize;
+    let mut last_added: Option<ByteSpan> = None;
+    for bm_sp in extra_bm_deletes {
+        while occ_idx < merged.len() && merged[occ_idx].end <= bm_sp.start {
+            occ_idx += 1;
+        }
+        let overlaps_occupied =
+            occ_idx < merged.len() && spans_overlap_bytes(merged[occ_idx], bm_sp);
+        let overlaps_added = last_added.is_some_and(|prev| spans_overlap_bytes(prev, bm_sp));
+        if !overlaps_occupied && !overlaps_added {
             patches.delete(bm_sp);
             occupied_spans.push(bm_sp);
+            if last_added.is_none_or(|prev| bm_sp.end > prev.end) {
+                last_added = Some(bm_sp);
+            }
         }
     }
 }
@@ -6439,6 +6599,7 @@ pub fn remove_zotero_citation_fields(
                 wholly_removed_field_indices.insert(part.zotero_fields[op.zf_pos].field.index);
             }
         }
+        let bref_index = BrefFieldIndex::build(idx, &wholly_removed_field_indices);
 
         let needs_marker_cleanup =
             opts.trim_whitespace && !opts.track && ops.iter().any(|op| op.whole_field_removed);
@@ -6524,12 +6685,7 @@ pub fn remove_zotero_citation_fields(
 
             // Collect exclusive ZOTERO_BREF_* bookmarks associated with this wholly removed field.
             let (surviving_bref_ids, removed_bref_ids, removed_bm_count) =
-                collect_exclusive_field_brefs(
-                    idx,
-                    f,
-                    &wholly_removed_field_indices,
-                    &mut extra_bm_deletes,
-                );
+                bref_index.collect_for_field(f, &mut extra_bm_deletes);
             report.bookmarks_removed += removed_bm_count;
 
             let (before_markers, after_markers) =
@@ -9130,5 +9286,358 @@ mod tests {
         .unwrap();
         assert!(re_parts.is_empty());
         assert_eq!(re_rep.fields_updated, 0);
+    }
+
+    #[test]
+    fn merge_and_remove_scale_with_300_citations_and_brefs() {
+        const PAIR_COUNT: usize = 150;
+        const FIELD_COUNT: usize = PAIR_COUNT * 2;
+
+        let field_rpr = RunBuilder::from_style("", &RunStyle::default()).build_rpr_xml();
+        let begin_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="begin"/></w:r>"#);
+        let end_marker = format!(r#"<w:r>{field_rpr}<w:fldChar w:fldCharType="end"/></w:r>"#);
+
+        let mut body_runs = String::with_capacity(FIELD_COUNT * 1024);
+        let mut remove_field_ids = Vec::with_capacity(FIELD_COUNT);
+        for pair_idx in 0..PAIR_COUNT {
+            for side in 0..2 {
+                let idx = pair_idx * 2 + side;
+                let key = format!("SCALEK{idx:03}");
+                let cid = format!("scaleCid{idx:03}");
+                let author = format!("Author{idx:03}");
+                let year = format!("{}", 1900 + (idx % 125));
+                let entry = sample_entry(&key, &[&author], &year);
+                let field_xml = ZoteroLiveBuilder::build_field_xml(
+                    &cid,
+                    &[entry],
+                    &format!("[{}]", idx + 1),
+                    false,
+                )
+                .unwrap();
+                let bm_id = idx + 1;
+                if side == 0 {
+                    // Start tag outside before field0, end tag inside field0 so gap between field0 and field1 is empty.
+                    let marked = field_xml.replacen(
+                        &end_marker,
+                        &format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>{end_marker}"#),
+                        1,
+                    );
+                    body_runs.push_str(&format!(
+                        r#"<w:bookmarkStart w:id="{bm_id}" w:name="ZOTERO_BREF_SCALE_{idx:03}"/>{marked}"#
+                    ));
+                } else {
+                    // Start tag inside field1, end tag outside after field1 so extra_bm_deletes is exercised on merge and remove.
+                    let marked = field_xml.replacen(
+                        &begin_marker,
+                        &format!(
+                            r#"{begin_marker}<w:bookmarkStart w:id="{bm_id}" w:name="ZOTERO_BREF_SCALE_{idx:03}"/>"#
+                        ),
+                        1,
+                    );
+                    body_runs.push_str(&format!(r#"{marked}<w:bookmarkEnd w:id="{bm_id}"/>"#));
+                }
+                remove_field_ids.push(cid);
+            }
+            body_runs.push_str(r#"<w:r><w:t xml:space="preserve"> sentence gap. </w:t></w:r>"#);
+        }
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{body_runs}</w:p></w:body></w:document>"#
+        );
+
+        let merge_start = std::time::Instant::now();
+        let (merged_parts, merge_rep) = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &doc)],
+            &CiteMergeOptions {
+                adjacent: true,
+                style_mode: Some(PreviewCiteStyle::NatureNumeric),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let merge_elapsed = merge_start.elapsed();
+        assert_eq!(merge_rep.groups_merged, PAIR_COUNT);
+        assert_eq!(merge_rep.fields_absorbed, PAIR_COUNT);
+        assert_eq!(merged_parts.len(), 1);
+        verify_well_formed_xml(&merged_parts[0].1).unwrap();
+        let merged_idx = DocumentIndex::parse(&merged_parts[0].1).unwrap();
+        assert!(validate_citations(&merged_parts[0].1, &merged_idx).is_ok());
+
+        // Remove 290 of the 300 citations so both surviving-field overlap checks
+        // and exclusive ZOTERO_BREF_* bookmark deletions are exercised at scale.
+        let remove_start = std::time::Instant::now();
+        let (removed_parts, remove_rep) = remove_zotero_citation_fields(
+            &[("word/document.xml", &doc)],
+            &CiteRemoveOptions {
+                field_ids: remove_field_ids[..FIELD_COUNT - 10].to_vec(),
+                sync_previews: false,
+                trim_whitespace: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let remove_elapsed = remove_start.elapsed();
+        assert_eq!(remove_rep.fields_removed, FIELD_COUNT - 10);
+        assert_eq!(remove_rep.bookmarks_removed, FIELD_COUNT - 10);
+        assert_eq!(removed_parts.len(), 1);
+        verify_well_formed_xml(&removed_parts[0].1).unwrap();
+        let removed_idx = DocumentIndex::parse(&removed_parts[0].1).unwrap();
+        assert!(validate_citations(&removed_parts[0].1, &removed_idx).is_ok());
+
+        eprintln!(
+            "[scaling-300] merge_150_pairs={:.2}ms remove_290_of_300={:.2}ms total={:.2}ms",
+            merge_elapsed.as_secs_f64() * 1000.0,
+            remove_elapsed.as_secs_f64() * 1000.0,
+            (merge_elapsed + remove_elapsed).as_secs_f64() * 1000.0,
+        );
+
+        let max_total = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        assert!(
+            merge_elapsed + remove_elapsed < max_total,
+            "300-citation merge + remove exceeded budget {max_total:?}: merge={merge_elapsed:?}, remove={remove_elapsed:?}"
+        );
+    }
+
+    fn make_test_field_span(
+        index: usize,
+        start: usize,
+        end: usize,
+        instr_text: &str,
+        display_text: &str,
+    ) -> wordx_span::FieldSpan {
+        wordx_span::FieldSpan {
+            index,
+            begin_run_span: ByteSpan { start, end: start },
+            separate_run_span: None,
+            end_run_span: Some(ByteSpan { start: end, end }),
+            full_span: ByteSpan { start, end },
+            para_idx: Some(0),
+            end_para_idx: Some(0),
+            instr_text: instr_text.to_string(),
+            display_text: display_text.to_string(),
+            fld_data: None,
+            balanced: true,
+            in_revision: false,
+        }
+    }
+
+    #[test]
+    fn field_span_index_handles_nested_and_boundary_non_zotero_fields() {
+        let fields = vec![
+            make_test_field_span(0, 10, 100, " OUTER ", "outer"),
+            make_test_field_span(1, 20, 50, " INNER ", "inner"),
+            make_test_field_span(2, 60, 60, " ZERO ", ""),
+            make_test_field_span(3, 120, 140, " TAIL ", "tail"),
+        ];
+        let index = FieldSpanIndex::build(&fields);
+
+        // Exhaustive parity check against the O(F) brute-force predicate.
+        for gap_start in [0, 5, 10, 15, 20, 50, 60, 61, 100, 120, 140, 150] {
+            for gap_end in [0, 10, 49, 50, 60, 99, 100, 119, 140, 150] {
+                let expected = fields
+                    .iter()
+                    .any(|f| f.full_span.start >= gap_start && f.full_span.end <= gap_end);
+                assert_eq!(
+                    index.has_field_within(gap_start, gap_end),
+                    expected,
+                    "mismatch for gap [{gap_start}, {gap_end}]"
+                );
+            }
+        }
+
+        // End-to-end check: a nested non-Zotero field between two Zotero citations
+        // must prevent adjacent-mode merging.
+        let e1 = sample_entry("NF1", &["Alpha"], "2023");
+        let e2 = sample_entry("NF2", &["Beta"], "2024");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidNf1", &[e1], "[1]", false).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cidNf2", &[e2], "[2]", false).unwrap();
+        let nested_non_zotero = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> IF 1 = 1 "</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:instrText>" "" </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t></w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        );
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}{nested_non_zotero}{f2}</w:p></w:body></w:document>"#
+        );
+        let (updated, rep) = merge_zotero_citation_fields_in_parts(
+            &[("word/document.xml", &doc)],
+            &CiteMergeOptions {
+                adjacent: true,
+                style_mode: Some(PreviewCiteStyle::NatureNumeric),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(updated.is_empty());
+        assert_eq!(rep.groups_merged, 0);
+    }
+
+    #[test]
+    fn post_sync_citation_index_preserves_first_match_and_fallback_order() {
+        let mut idx = DocumentIndex::parse(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+        )
+        .unwrap();
+        idx.fields = vec![
+            make_test_field_span(
+                0,
+                0,
+                10,
+                r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"dupCid","citationItems":[]} "#,
+                "first-dup",
+            ),
+            make_test_field_span(
+                1,
+                10,
+                20,
+                r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"dupCid","citationItems":[]} "#,
+                "second-dup",
+            ),
+            make_test_field_span(
+                2,
+                20,
+                30,
+                r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[]} "#,
+                "no-cid-field",
+            ),
+            make_test_field_span(
+                3,
+                30,
+                40,
+                r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"esc\"Cid","citationItems":[]} "#,
+                "escaped-cid",
+            ),
+        ];
+
+        let ps = PostSyncCitationIndex::build(&idx);
+        assert_eq!(ps.resolve_display_text(Some("dupCid"), 1), "first-dup");
+        assert_eq!(ps.resolve_display_text(Some("missingCid"), 0), "");
+        assert_eq!(ps.resolve_display_text(None, 2), "no-cid-field");
+        assert_eq!(ps.resolve_display_text(None, 99), "");
+        assert_eq!(ps.resolve_display_text(Some("esc\"Cid"), 0), "escaped-cid");
+    }
+
+    #[test]
+    fn bref_field_index_classifies_shared_exclusive_and_boundary_bookmarks() {
+        let mut idx = DocumentIndex::parse(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#,
+        )
+        .unwrap();
+        // Field 0 (surviving): [10, 30)
+        // Field 1 (removed):   [40, 60)
+        idx.fields = vec![
+            make_test_field_span(0, 10, 30, " SURV ", "[1]"),
+            make_test_field_span(1, 40, 60, " REM ", "[2]"),
+        ];
+        idx.bookmarks = vec![
+            // Shared across surviving field 0 and removed field 1 -> must survive.
+            wordx_span::BookmarkSpan {
+                id: "1".to_string(),
+                name: "ZOTERO_BREF_SHARED".to_string(),
+                para_idx: Some(0),
+                start_span: ByteSpan { start: 15, end: 20 },
+                end_span: Some(ByteSpan { start: 55, end: 62 }),
+            },
+            // Exclusive to removed field 1, with both tags outside [40, 60) -> removed + extra deletes.
+            wordx_span::BookmarkSpan {
+                id: "2".to_string(),
+                name: "ZOTERO_BREF_EXCL".to_string(),
+                para_idx: Some(0),
+                start_span: ByteSpan { start: 35, end: 40 },
+                end_span: Some(ByteSpan { start: 60, end: 65 }),
+            },
+            // Non-Zotero bookmark -> ignored.
+            wordx_span::BookmarkSpan {
+                id: "3".to_string(),
+                name: "_RefOther".to_string(),
+                para_idx: Some(0),
+                start_span: ByteSpan { start: 42, end: 44 },
+                end_span: Some(ByteSpan { start: 50, end: 52 }),
+            },
+            // Touches surviving field 0 ONLY at boundary 30 (strict overlap is false) and
+            // touches removed field 1 at inclusive boundary 40 -> exclusive to removed field 1.
+            wordx_span::BookmarkSpan {
+                id: "4".to_string(),
+                name: "ZOTERO_BREF_BOUNDARY".to_string(),
+                para_idx: Some(0),
+                start_span: ByteSpan { start: 30, end: 32 },
+                end_span: Some(ByteSpan { start: 38, end: 40 }),
+            },
+        ];
+
+        let removed_set: HashSet<usize> = [1usize].into_iter().collect();
+        let bref_idx = BrefFieldIndex::build(&idx, &removed_set);
+        let mut extra_deletes = Vec::new();
+        let (surviving_ids, removed_ids, removed_count) =
+            bref_idx.collect_for_field(&idx.fields[1], &mut extra_deletes);
+
+        assert_eq!(surviving_ids, ["1".to_string()].into_iter().collect());
+        assert_eq!(
+            removed_ids,
+            ["2".to_string(), "4".to_string()].into_iter().collect()
+        );
+        assert_eq!(removed_count, 2);
+        assert_eq!(
+            extra_deletes,
+            vec![
+                ByteSpan { start: 30, end: 32 },
+                ByteSpan { start: 38, end: 40 },
+                ByteSpan { start: 35, end: 40 },
+                ByteSpan { start: 60, end: 65 },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_extra_bookmark_deletes_handles_overlapping_occupied_and_duplicate_spans() {
+        let source = "0123456789abcdefghijABCDEFGHIJ";
+        let initial_occupied = vec![
+            ByteSpan { start: 10, end: 15 },
+            ByteSpan { start: 2, end: 6 },
+            ByteSpan { start: 6, end: 10 },
+        ];
+        let candidates = vec![
+            ByteSpan { start: 0, end: 2 },   // free -> delete
+            ByteSpan { start: 0, end: 2 },   // duplicate -> ignored
+            ByteSpan { start: 1, end: 3 },   // overlaps (0,2) and (2,6) -> skipped
+            ByteSpan { start: 4, end: 8 },   // overlaps (2,6)/(6,10) -> skipped
+            ByteSpan { start: 15, end: 18 }, // free -> delete
+            ByteSpan { start: 16, end: 20 }, // overlaps newly added (15,18) -> skipped
+            ByteSpan { start: 18, end: 21 }, // touches (15,18) -> free -> delete
+            ByteSpan { start: 6, end: 6 }, // zero-length between touching (2,6) & (6,10) -> no strict overlap
+        ];
+
+        let mut occupied = initial_occupied.clone();
+        let mut patches = PatchSet::new();
+        apply_extra_bookmark_deletes(candidates.clone(), &mut occupied, &mut patches);
+        let fast_result = patches.apply(source).unwrap();
+
+        // Brute-force reference matching original semantics.
+        let mut ref_candidates = candidates;
+        ref_candidates.sort_by_key(|s| (s.start, s.end));
+        ref_candidates.dedup();
+        let mut ref_occupied = initial_occupied;
+        let mut ref_patches = PatchSet::new();
+        for sp in ref_candidates {
+            if !ref_occupied.iter().any(|o| spans_overlap_bytes(*o, sp)) {
+                ref_patches.delete(sp);
+                ref_occupied.push(sp);
+            }
+        }
+        let ref_result = ref_patches.apply(source).unwrap();
+
+        assert_eq!(fast_result, ref_result);
+        assert_eq!(fast_result, "23456789abcdeBCDEFGHIJ");
     }
 }
