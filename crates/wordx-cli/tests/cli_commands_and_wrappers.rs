@@ -1,12 +1,12 @@
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::Value;
 use wordx_pkg::{DocxPackage, NewDocOptions, SaveOptions, create_new_docx, sha256_file_hex};
 
 mod common;
-use common::TempDirGuard;
+use common::{TempDirGuard, run_wordx, run_wordx_json, run_wordx_ok};
 
 fn save_plain(pkg: &mut DocxPackage, path: &Path) {
     pkg.save_atomic(
@@ -18,37 +18,6 @@ fn save_plain(pkg: &mut DocxPackage, path: &Path) {
         },
     )
     .unwrap();
-}
-
-fn run_wordx(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_wordx"))
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn run_wordx_ok(args: &[&str]) -> Output {
-    let out = run_wordx(args);
-    assert!(
-        out.status.success(),
-        "wordx {:?} failed (status={}):\nstdout={}\nstderr={}",
-        args,
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
-fn run_wordx_json(args: &[&str]) -> Value {
-    let out = run_wordx_ok(args);
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON from wordx {:?}: {e}\nstdout={}",
-            args,
-            String::from_utf8_lossy(&out.stdout)
-        )
-    })
 }
 
 fn write_tiny_png(path: &Path) {

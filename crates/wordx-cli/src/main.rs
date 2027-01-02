@@ -6,10 +6,12 @@ mod doc_cmds;
 mod edit_cmds;
 mod figure_cmds;
 mod format_cmds;
+mod help;
 mod mcp;
 mod mcp_schema;
 mod output;
 mod review_cmds;
+mod setup_cmds;
 mod table_cmds;
 
 use std::path::PathBuf;
@@ -27,12 +29,12 @@ use cite_cmds::{
     cmd_cite_sync_itemdata, cmd_cite_sync_preview_with_csl, cmd_cite_unformat_endnote,
     cmd_cite_upgrade_temp_in_library, parse_citation_mode,
 };
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use commands::{
-    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadSliceOptions, ReadView,
-    classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink_with_opts,
-    cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint_with_scope,
+    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, EXIT_USAGE_ERROR, FailOn, ReadFormat,
+    ReadSliceOptions, ReadView, classify_error_exit_code, cmd_check_dir, cmd_cite_list,
+    cmd_cite_unlink_with_opts, cmd_comments_list, cmd_doctor, cmd_inspect, cmd_lint_with_scope,
     cmd_locate_with_scope_and_bridge, cmd_math_render_with_mode, cmd_merge, cmd_new_full,
     cmd_outline, cmd_read_with_scope, cmd_stats_with_opts, cmd_template_fill, cmd_template_inspect,
     cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate,
@@ -93,7 +95,8 @@ use crate::commands::ProfileArg;
 #[command(
     name = "wordx",
     version,
-    about = "Surgical, zero-dependency Rust CLI for Word (.docx) manuscripts, Zotero/EndNote citations, and OMML math"
+    about = "Surgical Rust CLI for Word (.docx) manuscripts, citations, and math",
+    after_help = "Exit codes:\n  0  Success\n  1  Runtime, I/O, or config.toml error\n  2  Validation, lint threshold, or --check-only parity failure\n  3  --if-match SHA-256 conflict\n  4  CLI usage or argument parse error"
 )]
 struct Cli {
     /// Print unified paragraph/XML diff preview on stdout (or stderr with --json) before committing or during --dry-run
@@ -102,6 +105,9 @@ struct Cli {
     /// Disable creating/updating the single rolling *.backup_session.docx backup for this write
     #[arg(long, global = true)]
     no_backup: bool,
+    /// Ignore user config.toml and run with built-in default settings
+    #[arg(long, global = true)]
+    ignore_config: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -407,13 +413,250 @@ impl InsertParaArgs {
     }
 }
 
+/// Shared arguments for `wordx sync fields`.
+#[derive(Debug, Clone, Args)]
+struct SyncFieldsArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Recompute offline Zotero citation display runs before saving
+    #[arg(long)]
+    offline_cite_preview: bool,
+    /// Citation preview style when `--offline-cite-preview` is set (`nature`, `author-year`, `gbt7714-numeric`, `gbt7714-author-year`, `ieee`, `apa7`)
+    #[arg(long)]
+    cite_style: Option<String>,
+    /// Refresh fields via live Microsoft Word after saving
+    #[arg(long)]
+    word_refresh: bool,
+    /// Trigger Zotero Desktop Connector refresh if available
+    #[arg(long)]
+    zotero_refresh: bool,
+    /// Override Zotero Desktop local HTTP port (default `23119`)
+    #[arg(long)]
+    zotero_port: Option<u16>,
+    /// Prompt Word to refresh fields automatically when the document is opened
+    ///
+    /// Sets `<w:updateFields w:val="true"/>` in `word/settings.xml`.
+    #[arg(long)]
+    update_fields_on_open: bool,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl SyncFieldsArgs {
+    fn execute(self, cfg: &WordxConfig) -> Result<(), String> {
+        cmd_sync_fields(
+            &self.file,
+            self.commit.output.as_deref(),
+            self.offline_cite_preview,
+            self.cite_style.as_deref(),
+            self.word_refresh,
+            self.zotero_refresh,
+            self.zotero_port,
+            self.update_fields_on_open,
+            make_commit_args(&self.commit, cfg),
+            self.json,
+        )
+    }
+}
+
+/// Shared arguments for `wordx sync frontmatter`.
+#[derive(Debug, Clone, Args)]
+struct SyncFrontmatterArgs {
+    /// Source `.docx` whose leading front-matter paragraphs are copied
+    source: PathBuf,
+    /// One or more sibling `.docx` target files to update
+    #[arg(required = true)]
+    targets: Vec<PathBuf>,
+    /// Number of leading front-matter paragraphs to sync (auto-detected if omitted)
+    #[arg(long)]
+    paragraphs: Option<usize>,
+    /// Verify front-matter parity without writing changes (exit with code 2 on mismatch)
+    #[arg(long)]
+    check_only: bool,
+    /// Write synced target `.docx` files into this directory instead of modifying targets in place
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Simulate edits and emit the report without writing any changes to disk
+    #[arg(long)]
+    dry_run: bool,
+    /// Coordinate save-close-reopen with a running Microsoft Word instance for in-place writes
+    #[arg(long)]
+    word_sync: bool,
+    /// Require the destination file's current SHA-256 hex digest to match before writing
+    #[arg(long)]
+    if_match: Option<String>,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl SyncFrontmatterArgs {
+    fn execute(self, cfg: &WordxConfig) -> Result<(), (u8, String)> {
+        cmd_sync_frontmatter(
+            &self.source,
+            &self.targets,
+            self.paragraphs,
+            self.check_only,
+            self.output_dir.as_deref(),
+            make_commit(self.dry_run, self.word_sync, cfg, self.if_match),
+            self.json,
+        )
+        .map_err(|err| (err.exit_code(), err.to_string()))
+    }
+}
+
+/// Shared arguments for `wordx xref sync` and `wordx sync xref`.
+#[derive(Debug, Clone, Args)]
+struct XrefFieldSyncArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Prompt Word to refresh fields automatically when the document is opened
+    ///
+    /// Sets `<w:updateFields w:val="true"/>` in `word/settings.xml`.
+    #[arg(long)]
+    update_fields_on_open: bool,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl XrefFieldSyncArgs {
+    fn execute(self, cfg: &WordxConfig) -> Result<(), String> {
+        cmd_xref_sync(
+            &self.file,
+            self.commit.output.as_deref(),
+            self.update_fields_on_open,
+            make_commit_args(&self.commit, cfg),
+            self.json,
+        )
+    }
+}
+
+/// Shared arguments for `wordx eq sync` and `wordx sync eq`.
+#[derive(Debug, Clone, Args)]
+struct EqSyncArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Equation numbering mode (`auto`, `flat`, or `chapter`)
+    #[arg(long)]
+    numbering: Option<String>,
+    #[command(flatten)]
+    track_args: TrackArgs,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl EqSyncArgs {
+    fn execute(self, cfg: &WordxConfig) -> Result<(), String> {
+        cmd_eq_sync(
+            &self.file,
+            self.commit.output.as_deref(),
+            self.numbering.as_deref(),
+            self.track_args.track,
+            self.track_args.author.as_deref().unwrap_or(&cfg.author),
+            make_commit_args(&self.commit, cfg),
+            self.json,
+        )
+    }
+}
+
+/// Shared arguments for `wordx style import` and `wordx format style-import`.
+#[derive(Debug, Clone, Args)]
+struct StyleImportArgs {
+    /// Path to `.docx` file
+    file: PathBuf,
+    /// Reference `.docx` file to import style definitions from
+    #[arg(long)]
+    from: PathBuf,
+    /// Style IDs or names to import (comma-separated or repeated; imports all if omitted)
+    #[arg(long, value_delimiter = ',')]
+    styles: Vec<String>,
+    /// Also copy the theme from `--from`
+    ///
+    /// Copies `word/theme/theme1.xml` from the reference document alongside imported styles.
+    #[arg(long)]
+    include_theme: bool,
+    /// Overwrite existing style definitions in the target document
+    #[arg(long)]
+    overwrite: bool,
+    #[command(flatten)]
+    commit: CommitArgs,
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+impl StyleImportArgs {
+    fn execute(self, cfg: &WordxConfig) -> Result<(), String> {
+        cmd_style_import(
+            &self.file,
+            self.commit.output.as_deref(),
+            &self.from,
+            &self.styles,
+            self.include_theme,
+            self.overwrite,
+            make_commit_args(&self.commit, cfg),
+            self.json,
+        )
+    }
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Refresh cached TOC, cross-reference, and offline citation fields
+    ///
+    /// Syncs TOC/TOF/LOT, `SEQ`/`REF`/`PAGEREF`, and offline Zotero previews (quiet-open by default), with optional live Zotero or Microsoft Word refresh.
+    Fields(SyncFieldsArgs),
+    /// Copy title, authors, and affiliations to sibling `.docx` files
+    ///
+    /// Syncs leading front-matter (title, authors with superscripts, affiliations, and corresponding author) from a source `.docx` into sibling target files.
+    #[command(alias = "front-matter")]
+    Frontmatter(SyncFrontmatterArgs),
+    /// Auto-sync table numbers across captions and prose mentions
+    ///
+    /// Renumbers table captions and prose references (e.g. `Table 1`, `表1-2`) across the document and optional sibling files.
+    #[command(alias = "table")]
+    Tables {
+        #[command(flatten)]
+        args: XrefSyncArgs,
+    },
+    /// Auto-sync figure numbers across captions and prose mentions
+    ///
+    /// Renumbers figure captions and prose references (e.g. `Fig. 1`, `Fig. S1`, `图1-2`, bilingual captions, ranges, and lists).
+    #[command(alias = "figure")]
+    Figures {
+        #[command(flatten)]
+        args: XrefSyncArgs,
+    },
+    /// Recompute native Word cross-reference and TOC/TOF/LOT fields
+    ///
+    /// Updates cached display text for native Word `SEQ`, `REF`, `PAGEREF`, and `TOC`/`TOF`/`LOT` fields (quiet-open by default).
+    #[command(alias = "xrefs")]
+    Xref(XrefFieldSyncArgs),
+    /// Auto-sync numbered equations and prose references
+    ///
+    /// Synchronizes equation numbers `1..N` (or chapter-numbered `#(1-2)` / `式(1-2)`) across `<m:eqArr>` equation arrays and prose mentions.
+    #[command(alias = "equations", alias = "equation")]
+    Eq(EqSyncArgs),
+}
+
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, Markdown (--from-md), or a .dotx template populated with Markdown (--from-dotx + --from-md)
+    /// Create a new .docx from presets, .dotx, or Markdown
+    ///
+    /// Create a new minimal valid `.docx` file from built-in OOXML presets, an existing `.dotx` template, a Markdown file (`--from-md`), or a `.dotx` template populated with Markdown (`--from-dotx` + `--from-md`).
     New {
         /// Output path for the newly created `.docx` file
         file: PathBuf,
-        /// Built-in OOXML template preset (`blank`, `academic-en`, `academic-zh`, `nature`, `cover-letter`)
+        /// Built-in template preset (`blank`, `academic-en`, `academic-zh`, `nature`, `cover-letter`)
         #[arg(long, default_value = "blank")]
         preset: String,
         /// Create `.docx` from an existing Word `.dotx` template file (can be combined with `--from-md`)
@@ -425,10 +668,14 @@ enum Commands {
         /// Strip sample body paragraphs when creating from `--from-dotx` (keep styles, headers, footers, numbering; replaces template body cleanly when combined with `--from-md`)
         #[arg(long)]
         clear_body: bool,
-        /// Document title written to `docProps/core.xml` (`dc:title`)
+        /// Document title metadata
+        ///
+        /// Written to `docProps/core.xml` (`dc:title`).
         #[arg(long)]
         title: Option<String>,
-        /// Document creator written to `docProps/core.xml` (`dc:creator`)
+        /// Document author metadata
+        ///
+        /// Written to `docProps/core.xml` (`dc:creator`).
         #[arg(long)]
         author: Option<String>,
         /// Page paper size (`a4` or `letter`)
@@ -441,7 +688,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect package structure, namespaces, citations, math, and revision stats
+    /// Inspect document structure, citations, math, and stats
+    ///
+    /// Inspect package structure, XML namespaces, citations, math equations, and revision statistics.
     Inspect {
         /// Path to `.docx` file
         file: PathBuf,
@@ -452,18 +701,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect heading hierarchy, section spans, and per-section table/figure counts
+    /// Show heading hierarchy, sections, and table/figure counts
     Outline {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Target OOXML part (`body` or `word/...`)
+        /// Target document part (`body` or `word/...`)
         #[arg(long)]
         part: Option<String>,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Compute EN/CJK word counts, reading time, structural totals, and per-section breakdowns
+    /// Compute EN/CJK word counts, reading time, and breakdowns
+    ///
+    /// Compute English/CJK word counts, reading time, structural totals, and per-section breakdowns.
     Stats {
         /// Path to `.docx` file
         file: PathBuf,
@@ -473,7 +724,9 @@ enum Commands {
         /// Include per-section word count breakdown
         #[arg(long)]
         by_section: bool,
-        /// Exclude text inside `<w:tbl>` tables from counts
+        /// Exclude text inside tables from counts
+        ///
+        /// Excludes text inside `<w:tbl>` table elements when computing word and character counts.
         #[arg(long)]
         exclude_tables: bool,
         /// Include footnote and endnote text in counts
@@ -494,7 +747,9 @@ enum Commands {
         /// Comma-separated section heading substrings to exclude from counts
         #[arg(long, value_delimiter = ',')]
         exclude_sections: Vec<String>,
-        /// Write computed word/character counts back to `docProps/app.xml`
+        /// Write computed word and character counts back to document properties
+        ///
+        /// Updates cached word and character statistics in `docProps/app.xml`.
         #[arg(long)]
         sync_app_xml: bool,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
@@ -513,7 +768,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Read paragraphs with compact folded math and citation markers
+    /// Read paragraphs with folded math and citation markers
     Read {
         /// Path to .docx file
         file: PathBuf,
@@ -550,7 +805,7 @@ enum Commands {
         #[arg(long)]
         max_chars: Option<usize>,
     },
-    /// Search paragraphs by text or regex with compact output
+    /// Search document text by substring or regex
     Search {
         /// Path to .docx file
         file: PathBuf,
@@ -580,7 +835,9 @@ enum Commands {
         #[arg(long)]
         max_chars: Option<usize>,
     },
-    /// Validate XML well-formedness, mc:Ignorable namespaces, and citation JSON/XML integrity
+    /// Validate document XML, namespaces, media, and citations
+    ///
+    /// Validate XML well-formedness, `mc:Ignorable` namespaces, package media integrity, and citation JSON/XML structure.
     Validate {
         /// Path to `.docx` file
         file: PathBuf,
@@ -591,7 +848,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run academic and OOXML hygiene checks (spacing, dashes, p-values, math slashes)
+    /// Check academic typography, spacing, dashes, and hygiene
+    ///
+    /// Run academic and OOXML hygiene checks (spacing, dashes, p-values, math slashes, fonts, and layout).
     Lint {
         /// Path to .docx file
         file: PathBuf,
@@ -613,7 +872,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Validate and lint a directory or glob of .docx files sequentially with bounded O(single-doc) memory
+    /// Validate and lint a directory or glob of .docx files
+    ///
+    /// Validate and lint a directory or glob of `.docx` files sequentially with bounded O(single-doc) memory.
     CheckDir {
         /// Directory path or glob pattern (e.g. papers or papers/**/*.docx)
         target: String,
@@ -633,22 +894,22 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Surgical paragraph editing (replace-text, insert-after, insert-before, delete-para)
+    /// Edit paragraphs (replace, insert, delete, split, append)
     Edit {
         #[command(subcommand)]
         action: EditCmd,
     },
-    /// Inspect and surgically update fonts, sizes, colors, spacing, margins, and journal presets
+    /// Format text, paragraphs, pages, styles, fonts, and TOC
     Format {
         #[command(subcommand)]
         action: FormatCmd,
     },
-    /// Read and edit Word tables and checkboxes (preserving borders, widths, and styles)
+    /// Read, edit, style, resize, merge, split, and export tables
     Table {
         #[command(subcommand)]
         action: TableCmd,
     },
-    /// Execute a transactional JSON batch of surgical edits, table updates, and review actions
+    /// Run a transactional JSON batch of edits and review ops
     #[command(after_help = concat!(
         "Example script.json (atomic single-write execution; prefer over shell `for` loops to save SSD writes):\n",
         "  {\"ops\":[",
@@ -684,27 +945,29 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Track Changes statistics and dry-run/live accept-all with orphan math diagnostics
+    /// Inspect, accept, or reject Track Changes revisions
     Review {
         #[command(subcommand)]
         action: ReviewCmd,
     },
-    /// Inspect or strip reviewer comments
+    /// List, add, resolve, strip, or export reviewer comments
     Comments {
         #[command(subcommand)]
         action: CommentsCmd,
     },
-    /// Inspect, validate, or unlink citation fields (Zotero, EndNote, Mendeley, NoteExpress)
+    /// Manage Zotero, EndNote, Mendeley, and NoteExpress citations
     Cite {
         #[command(subcommand)]
         action: CiteCmd,
     },
-    /// Compile LaTeX-subset math into Word-native <m:oMath> XML
+    /// Render LaTeX math and manage native Word equations
+    ///
+    /// Compile LaTeX-subset math into Word-native `<m:oMath>` XML and list, replace, or delete document equations.
     Math {
         #[command(subcommand)]
         action: MathCmd,
     },
-    /// Query live Microsoft Word for exact rendered page and line number
+    /// Query live Microsoft Word for rendered page and line
     Locate {
         /// Path to .docx file
         file: PathBuf,
@@ -720,22 +983,28 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// DrawingML figure inspection, replacement, insertion, and auto cross-ref management
+    /// Inspect, insert, replace, resize, audit, and sync figures
+    ///
+    /// DrawingML figure inspection, replacement, insertion, property updates, auditing, and auto cross-reference management.
     Figure {
         #[command(subcommand)]
         action: FigureCmd,
     },
-    /// List or synchronize native Word SEQ/REF cross-reference fields
+    /// List or synchronize native Word cross-reference fields
+    ///
+    /// List or synchronize native Word `SEQ`, `REF`, and `PAGEREF` cross-reference fields.
     Xref {
         #[command(subcommand)]
         action: XrefCmd,
     },
-    /// Auto-sync and link equation cross-references (<m:eqArr> #(n) and Eq. (N))
+    /// Sync and link numbered equations and prose references
+    ///
+    /// Auto-sync and link equation cross-references (`<m:eqArr>` `#(n)` and `Eq. (N)`).
     Eq {
         #[command(subcommand)]
         action: EqCmd,
     },
-    /// Generate word-level Track Changes redline diff between two .docx manuscripts
+    /// Generate a word-level Track Changes redline diff
     Diff {
         /// Path to the original/baseline `.docx` manuscript
         old: PathBuf,
@@ -760,7 +1029,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Concatenate multiple .docx documents onto a base .docx with ID, style, and media remapping
+    /// Combine multiple .docx documents onto a base document
+    ///
+    /// Concatenate multiple `.docx` documents onto a base `.docx` with ID, style, and media remapping.
     Merge {
         /// Path to the primary base `.docx` file
         base: PathBuf,
@@ -792,7 +1063,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Split a .docx manuscript by heading level, section break, or paragraph range into valid standalone .docx files
+    /// Split a .docx by heading, section, or paragraph range
     Split {
         /// Path to `.docx` file
         file: PathBuf,
@@ -821,7 +1092,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Restore a .docx file from its single rolling *.backup_session.docx backup
+    /// Restore a .docx from its rolling session backup
+    ///
+    /// Restore a `.docx` file from its single rolling `*.backup_session.docx` backup (alias: `restore-backup`).
     #[command(visible_alias = "restore-backup")]
     Undo {
         /// Path to `.docx` file
@@ -839,12 +1112,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List, add, or delete footnotes and endnotes
+    /// List, add, delete, convert, or configure notes
+    ///
+    /// List, add, delete, convert, or configure footnotes and endnotes.
     Footnote {
         #[command(subcommand)]
         action: FootnoteCmd,
     },
-    /// Inspect or strip identifying metadata, anonymize authors, strip rsid attributes, prune media, or fix docPr IDs
+    /// Strip metadata, hidden text, macros, or author details
+    ///
+    /// Inspect or strip identifying metadata (`docProps/core.xml`, `docProps/app.xml`), anonymize authors, strip `w:rsid*` attributes, prune unused `word/media/` files, or fix `<wp:docPr>` IDs.
     Sanitize {
         /// Path to .docx file
         file: PathBuf,
@@ -890,67 +1167,88 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List, add, or validate external hyperlinks
+    /// List, add, update, or validate external hyperlinks
     Link {
         #[command(subcommand)]
         action: LinkCmd,
     },
-    /// Export .docx to PDF or rasterized PNG page images
+    /// Export a .docx to PDF, PNG page images, or Markdown
     Export {
         #[command(subcommand)]
         action: ExportCmd,
     },
-    /// Inspect or insert native Word numbering.xml bulleted/decimal/outline lists
+    /// Inspect, insert, or restart bulleted and numbered lists
+    ///
+    /// Inspect, insert, or restart native Word `word/numbering.xml` bulleted, decimal, and outline lists.
     List {
         #[command(subcommand)]
         action: ListCmd,
     },
-    /// Inspect, create/edit, or unlink per-section headers (default/first/even)
+    /// Inspect, edit, or unlink per-section page headers
     Header {
         #[command(subcommand)]
         action: HeaderFooterCmd,
     },
-    /// Inspect, create/edit, or unlink per-section footers (default/first/even)
+    /// Inspect, edit, or unlink per-section page footers
     Footer {
         #[command(subcommand)]
         action: HeaderFooterCmd,
     },
-    /// Inspect and update Content Controls (<w:sdt>) while preserving <w:sdtPr> metadata
+    /// Inspect and update Word Content Controls
+    ///
+    /// Inspect and update Word Content Controls (`<w:sdt>`) while preserving `<w:sdtPr>` metadata, tags, aliases, and data bindings.
     Sdt {
         #[command(subcommand)]
         action: SdtCmd,
     },
-    /// List, read, and update textboxes (<wps:txbx> / <v:textbox>) keeping mc:Choice and mc:Fallback synchronized
+    /// List, read, and update textboxes across document views
+    ///
+    /// List, read, and update textboxes (`<wps:txbx>` / `<v:textbox>`) while keeping `<mc:Choice>` and `<mc:Fallback>` views synchronized.
     Textbox {
         #[command(subcommand)]
         action: TextboxCmd,
     },
-    /// List, add, or delete Word bookmarks (<w:bookmarkStart> / <w:bookmarkEnd>)
+    /// List, add, or delete Word bookmarks
+    ///
+    /// List, add, or delete Word bookmarks (`<w:bookmarkStart>` / `<w:bookmarkEnd>`).
     Bookmark {
         #[command(subcommand)]
         action: BookmarkCmd,
     },
-    /// Inspect or fill {{key}} template placeholders across body, tables, headers, footers, and notes
+    /// Inspect or fill {{key}} template placeholders
     Template {
         #[command(subcommand)]
         action: TemplateCmd,
     },
-    /// Read or update core.xml, app.xml, and non-Zotero custom.xml document metadata
+    /// Read or update document properties and custom metadata
+    ///
+    /// Read or update `docProps/core.xml`, `docProps/app.xml`, and non-Zotero `docProps/custom.xml` document metadata.
     Meta {
         #[command(subcommand)]
         action: MetaCmd,
     },
-    /// Import style definitions (and optional theme) from a reference .docx
+    /// Import style definitions and theme from a reference .docx
     Style {
         #[command(subcommand)]
         action: StyleCmd,
     },
-    /// List, inspect, and update native DrawingML charts (chart*.xml) and embedded .xlsx sheets
+    /// List, inspect, and update embedded charts and sheet data
+    ///
+    /// List, inspect, and update native DrawingML charts (`chart*.xml`) and embedded `.xlsx` spreadsheets.
     Chart {
         #[command(subcommand)]
         action: ChartCmd,
     },
-    /// Sync TOC/TOF/LOT, SEQ/REF/PAGEREF & offline Zotero previews (quiet-open by default), and optionally probe Zotero/Word
+    /// Synchronize fields, front-matter, tables, figures, and eqs
+    ///
+    /// Unified entry point for synchronizing cached fields, front-matter, tables, figures, cross-references, and equations.
+    Sync {
+        #[command(subcommand)]
+        action: SyncCmd,
+    },
+    /// Refresh cached TOC, cross-ref, and offline citation fields
+    ///
+    /// Sync TOC/TOF/LOT, `SEQ`/`REF`/`PAGEREF`, and offline Zotero previews (quiet-open by default), and optionally probe live Zotero or Microsoft Word.
     SyncFields {
         /// Path to `.docx` file
         file: PathBuf,
@@ -969,7 +1267,9 @@ enum Commands {
         /// Override Zotero Desktop local HTTP port (default `23119`)
         #[arg(long)]
         zotero_port: Option<u16>,
-        /// Set `<w:updateFields w:val="true"/>` in `word/settings.xml` (prompts Word on open)
+        /// Prompt Word to refresh fields automatically when the document is opened
+        ///
+        /// Sets `<w:updateFields w:val="true"/>` in `word/settings.xml`.
         #[arg(long)]
         update_fields_on_open: bool,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
@@ -988,7 +1288,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Sync leading front-matter (title, authors+superscripts, affiliations, corresponding author) from a source .docx into sibling target .docx files
+    /// Copy title, authors, and affiliations to sibling files
+    ///
+    /// Sync leading front-matter (title, authors+superscripts, affiliations, corresponding author) from a source `.docx` into sibling target `.docx` files.
     SyncFrontmatter {
         /// Source `.docx` whose leading front-matter paragraphs are copied
         source: PathBuf,
@@ -998,12 +1300,18 @@ enum Commands {
         /// Number of leading front-matter paragraphs to sync (auto-detected if omitted)
         #[arg(long)]
         paragraphs: Option<usize>,
-        /// Verify front-matter parity without writing changes (exit non-zero on mismatch)
+        /// Verify front-matter parity without writing changes (exit with code 2 on mismatch)
         #[arg(long)]
         check_only: bool,
+        /// Write synced target `.docx` files into this directory instead of modifying targets in place
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
         /// Simulate edits and emit the report without writing any changes to disk
         #[arg(long)]
         dry_run: bool,
+        /// Coordinate save-close-reopen with a running Microsoft Word instance for in-place writes
+        #[arg(long)]
+        word_sync: bool,
         /// Require the destination file's current SHA-256 hex digest to match before writing
         #[arg(long)]
         if_match: Option<String>,
@@ -1011,21 +1319,73 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
+    /// Diagnose local Zotero, Word/LibreOffice, and temp setup
+    ///
+    /// Diagnose local wordx environment (`config.toml`, Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk).
     Doctor {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Generate shell completion script for bash, zsh, fish, or powershell
+    /// Generate shell completions (bash, zsh, fish, PowerShell)
     Completions {
         /// Target shell (`bash`, `zsh`, `fish`, or `powershell`)
         #[arg(value_enum)]
         shell: CompletionShell,
     },
-    /// Start sandboxed Model Context Protocol (MCP) server over stdio
+    /// Start sandboxed Model Context Protocol (MCP) stdio server
     Mcp {
         /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable; defaults to current dir if no root flags are given)
+        #[arg(long = "allow-dir")]
+        allow_dirs: Vec<PathBuf>,
+        /// Read-only sandbox directory root(s) allowed for MCP file reads (repeatable)
+        #[arg(long = "allow-read-dir")]
+        allow_read_dirs: Vec<PathBuf>,
+        /// Writable sandbox directory root(s) allowed for MCP file writes (repeatable)
+        #[arg(long = "allow-write-dir")]
+        allow_write_dirs: Vec<PathBuf>,
+        /// Disable all mutating MCP tools (allow read/inspect/validate/lint only)
+        #[arg(long)]
+        read_only: bool,
+        /// Default Track Changes / comment author name for this MCP session
+        #[arg(long)]
+        author: Option<String>,
+        /// Comma-separated MCP toolsets to expose (`core`, `cite`, `xref`, `review`, `layout`, `all`)
+        #[arg(long = "toolset", value_delimiter = ',')]
+        toolsets: Vec<String>,
+        /// Wrap document-derived text in untrusted-content delimiter fences in MCP responses
+        #[arg(long)]
+        untrusted_fence: bool,
+        /// Disallow overwriting input files in place (require explicit `output` path)
+        #[arg(long)]
+        no_overwrite: bool,
+    },
+    /// Register the wordx MCP server and install the agent skill
+    ///
+    /// Register the wordx MCP server in a supported client config and install the bundled agent SKILL.md.
+    Setup {
+        /// Target MCP client (`claude-code`, `cursor`, `antigravity`, or `claude-desktop`)
+        #[arg(long, value_enum)]
+        client: setup_cmds::SetupClient,
+        /// Override target MCP client JSON config path
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+        /// Override directory where `SKILL.md` is installed
+        #[arg(long)]
+        skill_dir: Option<PathBuf>,
+        /// Skip installing the bundled `SKILL.md` agent skill
+        #[arg(long)]
+        skip_skill: bool,
+        /// Overwrite a different existing `mcpServers.wordx` entry or user-edited `SKILL.md`
+        #[arg(long)]
+        force: bool,
+        /// Preview target paths and config changes without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+        /// Sandbox directory root(s) allowed for MCP file reads and writes (repeatable)
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
         /// Read-only sandbox directory root(s) allowed for MCP file reads (repeatable)
@@ -1540,17 +1900,23 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Set custom column widths (twips or percentages) syncing w:tblGrid and w:tcW
+    /// Set custom table column widths (units or percentages)
+    ///
+    /// Set custom column widths (in twips, 1/20 pt, or percentages) while syncing `w:tblGrid` and `w:tcW`.
     Widths {
         /// Path to `.docx` file
         file: PathBuf,
         /// 0-based table index
         #[arg(long, default_value_t = 0)]
         table: usize,
-        /// Comma-separated column widths (twips, or percentages when `--percent` is set)
+        /// Comma-separated column widths (1/20 pt units, or percentages with `--percent`)
+        ///
+        /// Comma-separated column widths in twips (1/20 pt), or percentages of total table width when `--percent` is set. Updates both `w:tblGrid` and `w:tcW`.
         #[arg(long)]
         widths: String,
-        /// Interpret `--widths` as percentages of table width instead of twips
+        /// Interpret `--widths` as percentages of total table width
+        ///
+        /// Interpret `--widths` as percentages of total table width instead of twips (1/20 pt).
         #[arg(long)]
         percent: bool,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
@@ -1569,7 +1935,9 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, hAlign, preset, tblCellMar)
+    /// Set table row, cell, alignment, shading, and padding properties
+    ///
+    /// Set row, cell, and table properties including repeating headers (`tblHeader`), row page-break lock (`cantSplit`), shading, vertical/horizontal alignment, border presets, and cell padding (`tblCellMar`).
     Props {
         /// Path to `.docx` file
         file: PathBuf,
@@ -1583,9 +1951,13 @@ enum TableCmd {
         #[arg(long)]
         cols: Option<String>,
         /// Repeat targeted row(s) as header across page breaks (`true` or `false`)
+        ///
+        /// Sets or clears `<w:tblHeader/>` on targeted rows.
         #[arg(long, action = clap::ArgAction::Set)]
         tbl_header: Option<bool>,
         /// Prevent targeted row(s) from splitting across pages (`true` or `false`)
+        ///
+        /// Sets or clears `<w:cantSplit/>` on targeted rows.
         #[arg(long, action = clap::ArgAction::Set)]
         cant_split: Option<bool>,
         /// Cell background fill hex color (`RRGGBB` e.g. `F2F2F2`, or `clear`/`auto`)
@@ -1600,22 +1972,34 @@ enum TableCmd {
         /// Border preset (`three-line`, `apa`, `ieee`, or `grid`)
         #[arg(long)]
         preset: Option<String>,
-        /// Uniform cell padding in twips for all four sides (`<w:tblCellMar>`)
+        /// Uniform cell padding for all four sides (1/20 pt units)
+        ///
+        /// Uniform cell padding in twips (1/20 pt) for all four sides (`<w:tblCellMar>`).
         #[arg(long)]
         margin: Option<u32>,
-        /// Top cell padding in twips (overrides `--margin`)
+        /// Top cell padding (1/20 pt units; overrides `--margin`)
+        ///
+        /// Top cell padding in twips (1/20 pt); overrides `--margin`.
         #[arg(long)]
         margin_top: Option<u32>,
-        /// Bottom cell padding in twips (overrides `--margin`)
+        /// Bottom cell padding (1/20 pt units; overrides `--margin`)
+        ///
+        /// Bottom cell padding in twips (1/20 pt); overrides `--margin`.
         #[arg(long)]
         margin_bottom: Option<u32>,
-        /// Left cell padding in twips (overrides `--margin`)
+        /// Left cell padding (1/20 pt units; overrides `--margin`)
+        ///
+        /// Left cell padding in twips (1/20 pt); overrides `--margin`.
         #[arg(long)]
         margin_left: Option<u32>,
-        /// Right cell padding in twips (overrides `--margin`)
+        /// Right cell padding (1/20 pt units; overrides `--margin`)
+        ///
+        /// Right cell padding in twips (1/20 pt); overrides `--margin`.
         #[arg(long)]
         margin_right: Option<u32>,
-        /// Enable or disable cell Fit Text (<w:tcFitText/>) on targeted cells
+        /// Enable or disable Fit Text on targeted cells
+        ///
+        /// Sets or clears `<w:tcFitText/>` on targeted cells.
         #[arg(long, action = clap::ArgAction::Set)]
         fit_text: Option<bool>,
         #[command(flatten)]
@@ -1668,7 +2052,9 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Export a table to RFC-4180 CSV, TSV, Markdown, or JSON (normalizing gridSpan/vMerge)
+    /// Export a table to CSV, TSV, Markdown, or JSON
+    ///
+    /// Export a table to RFC-4180 CSV, TSV, Markdown, or JSON while normalizing merged cells (`gridSpan`/`vMerge`).
     Export {
         /// Path to `.docx` file
         file: PathBuf,
@@ -1685,7 +2071,9 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Create and insert a styled <w:tbl> from an RFC-4180 CSV or TSV file
+    /// Create and insert a styled table from a CSV or TSV file
+    ///
+    /// Create and insert a styled `<w:tbl>` table from an RFC-4180 CSV or TSV file.
     FromCsv {
         /// Path to `.docx` file
         file: PathBuf,
@@ -1698,7 +2086,9 @@ enum TableCmd {
         /// Table border preset (`three-line`, `apa`, `ieee`, or `grid`)
         #[arg(long)]
         preset: Option<String>,
-        /// Mark the first CSV row as a repeating `<w:tblHeader/>` row
+        /// Mark the first CSV row as a repeating header row
+        ///
+        /// Adds `<w:tblHeader/>` to the first row so it repeats across page breaks.
         #[arg(long)]
         has_header: bool,
         /// Single-character field delimiter (defaults to tab for `.tsv`, comma otherwise)
@@ -3106,61 +3496,15 @@ enum XrefCmd {
         json: bool,
     },
     /// Recompute native Word SEQ/REF/PAGEREF and TOC/TOF/LOT display text (quiet-open by default)
-    Sync {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Set `<w:updateFields w:val="true"/>` in `word/settings.xml`
-        #[arg(long)]
-        update_fields_on_open: bool,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Sync(XrefFieldSyncArgs),
 }
 
 #[derive(Subcommand)]
 enum EqCmd {
-    /// Auto-sync equation numbers 1..N (or chapter-numbered e.g. #(1-2) / 式(1-2)) across <m:eqArr> and prose mentions
-    Sync {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Equation numbering mode (`auto`, `flat`, or `chapter`)
-        #[arg(long)]
-        numbering: Option<String>,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
-        #[arg(long)]
-        track: bool,
-        /// Author name recorded on Track Changes elements (defaults to configured wordx author)
-        #[arg(long)]
-        author: Option<String>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    /// Auto-sync equation numbers across equation blocks and prose mentions
+    ///
+    /// Auto-sync equation numbers 1..N (or chapter-numbered e.g. `#(1-2)` / `式(1-2)`) across `<m:eqArr>` and prose mentions.
+    Sync(EqSyncArgs),
     /// Link equation blocks and prose Eq. (N) / 式(1-2) mentions into bookmarks + SEQ/REF fields
     Link {
         /// Path to `.docx` file
@@ -3990,7 +4334,9 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// List styles defined in word/styles.xml
+    /// List paragraph, character, and table styles in the document
+    ///
+    /// List styles defined in `word/styles.xml`.
     Styles {
         /// Path to `.docx` file
         file: PathBuf,
@@ -4048,6 +4394,10 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Import styles and optional theme from a reference `.docx`
+    ///
+    /// Import styles (plus transitive `basedOn`/`link`/`next` dependencies) and optional `word/theme/theme1.xml` from a reference `.docx` (companion to `wordx style import`).
+    StyleImport(StyleImportArgs),
     /// Clear direct run formatting overrides across targeted paragraphs (keeps math/fields/superscript)
     Clear {
         /// Path to .docx file
@@ -4537,7 +4887,9 @@ enum HeaderFooterCmd {
 
 #[derive(Subcommand)]
 enum SdtCmd {
-    /// List all <w:sdt> Content Controls with index, id, tag, alias, kind, lock status, and text preview
+    /// List all Word Content Controls with index, tag, alias, and text preview
+    ///
+    /// List all `<w:sdt>` Content Controls with index, `<w:id>`, `<w:tag>`, `<w:alias>`, kind, lock status, and text preview.
     List {
         /// Path to `.docx` file
         file: PathBuf,
@@ -4545,46 +4897,64 @@ enum SdtCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect full text and metadata of a single <w:sdt> Content Control
+    /// Inspect full text and metadata of a single Content Control
+    ///
+    /// Inspect full text and `<w:sdtPr>` metadata of a single `<w:sdt>` Content Control.
     Get {
         /// Path to `.docx` file
         file: PathBuf,
         /// 0-based Content Control index from `wordx sdt list`
         #[arg(long)]
         idx: Option<usize>,
-        /// Content Control `<w:id>` attribute value
+        /// Content Control ID value
+        ///
+        /// Matches the Content Control `<w:id>` attribute value.
         #[arg(long)]
         id: Option<String>,
-        /// Content Control `<w:tag>` value
+        /// Content Control tag value
+        ///
+        /// Matches the Content Control `<w:tag>` value.
         #[arg(long)]
         tag: Option<String>,
-        /// Content Control `<w:alias>` display title
+        /// Content Control display title
+        ///
+        /// Matches the Content Control `<w:alias>` display title.
         #[arg(long)]
         alias: Option<String>,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
     },
-    /// Update text inside a <w:sdt> Content Control (preserving <w:sdtPr>, dataBinding, tag, and rPr)
+    /// Update text inside a Content Control while preserving its metadata
+    ///
+    /// Update text inside a `<w:sdt>` Content Control while preserving `<w:sdtPr>`, `dataBinding`, tag, and run formatting (`rPr`).
     Set {
         /// Path to `.docx` file
         file: PathBuf,
         /// 0-based Content Control index from `wordx sdt list`
         #[arg(long)]
         idx: Option<usize>,
-        /// Content Control `<w:id>` attribute value
+        /// Content Control ID value
+        ///
+        /// Matches the Content Control `<w:id>` attribute value.
         #[arg(long)]
         id: Option<String>,
-        /// Content Control `<w:tag>` value
+        /// Content Control tag value
+        ///
+        /// Matches the Content Control `<w:tag>` value.
         #[arg(long)]
         tag: Option<String>,
-        /// Content Control `<w:alias>` display title
+        /// Content Control display title
+        ///
+        /// Matches the Content Control `<w:alias>` display title.
         #[arg(long)]
         alias: Option<String>,
         /// Replacement plain text for the Content Control
         #[arg(long)]
         text: String,
-        /// Allow updating even if the Content Control has a `<w:lock>` attribute
+        /// Allow updating even if the Content Control is locked
+        ///
+        /// Overrides a Content Control `<w:lock>` attribute.
         #[arg(long)]
         force: bool,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
@@ -4607,11 +4977,13 @@ enum SdtCmd {
 
 #[derive(Subcommand)]
 enum TextboxCmd {
-    /// List textboxes (<wps:txbx> / <v:textbox>) with Choice/Fallback sync status and text preview
+    /// List textboxes with view sync status and text preview
+    ///
+    /// List textboxes (`<wps:txbx>` / `<v:textbox>`) with `<mc:Choice>`/`<mc:Fallback>` sync status and text preview.
     List {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
+        /// Target document part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
         /// Emit machine-readable JSON output
@@ -4622,16 +4994,20 @@ enum TextboxCmd {
     Read {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
+        /// Target document part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
         /// 0-based textbox index from `wordx textbox list`
         #[arg(long)]
         idx: Option<usize>,
-        /// Drawing `<wp:docPr id="...">` or VML shape ID
+        /// Drawing or shape ID
+        ///
+        /// Matches `<wp:docPr id="...">` or VML shape ID.
         #[arg(long)]
         id: Option<String>,
-        /// Drawing `<wp:docPr name="...">` or shape name
+        /// Drawing or shape name
+        ///
+        /// Matches `<wp:docPr name="...">` or shape name.
         #[arg(long)]
         name: Option<String>,
         /// Match textbox whose text contains this substring
@@ -4641,20 +5017,26 @@ enum TextboxCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Replace text inside a textbox while keeping <mc:Choice> and <mc:Fallback> synchronized
+    /// Replace text inside a textbox across modern and fallback views
+    ///
+    /// Replace text inside a textbox (`<wps:txbx>` / `<v:textbox>`) while keeping `<mc:Choice>` and `<mc:Fallback>` synchronized.
     ReplaceText {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Target OOXML part (`body`, `header1`, `footer1`, or `word/...`)
+        /// Target document part (`body`, `header1`, `footer1`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
         /// 0-based textbox index from `wordx textbox list`
         #[arg(long)]
         idx: Option<usize>,
-        /// Drawing `<wp:docPr id="...">` or VML shape ID
+        /// Drawing or shape ID
+        ///
+        /// Matches `<wp:docPr id="...">` or VML shape ID.
         #[arg(long)]
         id: Option<String>,
-        /// Drawing `<wp:docPr name="...">` or shape name
+        /// Drawing or shape name
+        ///
+        /// Matches `<wp:docPr name="...">` or shape name.
         #[arg(long)]
         name: Option<String>,
         /// Match textbox whose text contains this substring
@@ -4672,7 +5054,9 @@ enum TextboxCmd {
         /// Treat `--new` as literal plain text without inline Markdown parsing
         #[arg(long)]
         plain: bool,
-        /// Emit Word Track Changes (`<w:ins>` / `<w:del>`) instead of silent edits
+        /// Emit Word Track Changes instead of silent edits
+        ///
+        /// Emits `<w:ins>` / `<w:del>` Track Changes instead of silent edits.
         #[arg(long)]
         track: bool,
         /// Author name recorded on Track Changes elements (defaults to configured wordx author)
@@ -4698,7 +5082,9 @@ enum TextboxCmd {
 
 #[derive(Subcommand)]
 enum BookmarkCmd {
-    /// List bookmarks in word/document.xml (excludes internal _GoBack/_Ref* unless --all)
+    /// List document bookmarks (excludes internal Word bookmarks unless `--all`)
+    ///
+    /// List bookmarks in `word/document.xml` (excludes internal `_GoBack` / `_Ref*` bookmarks unless `--all` is passed).
     List {
         /// Path to `.docx` file
         file: PathBuf,
@@ -4709,7 +5095,9 @@ enum BookmarkCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Add a <w:bookmarkStart>/<w:bookmarkEnd> pair wrapping target text or a whole paragraph
+    /// Add a bookmark wrapping target text or a whole paragraph
+    ///
+    /// Add a `<w:bookmarkStart>` / `<w:bookmarkEnd>` pair wrapping target text or a whole paragraph.
     Add {
         /// Path to `.docx` file
         file: PathBuf,
@@ -4719,7 +5107,9 @@ enum BookmarkCmd {
         /// Target paragraph by unique substring
         #[arg(long)]
         anchor: Option<String>,
-        /// Bookmark name (`w:name`)
+        /// Bookmark name
+        ///
+        /// Sets the bookmark `w:name` attribute.
         #[arg(long)]
         name: String,
         /// Exact substring within the paragraph to wrap (wraps entire paragraph if omitted)
@@ -4741,14 +5131,18 @@ enum BookmarkCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a bookmark by --name or --id
+    /// Delete a bookmark by `--name` or `--id`
     Delete {
         /// Path to `.docx` file
         file: PathBuf,
-        /// Bookmark name (`w:name`) to remove
+        /// Bookmark name to remove
+        ///
+        /// Matches the bookmark `w:name` attribute.
         #[arg(long)]
         name: Option<String>,
-        /// Bookmark numeric `w:id` to remove
+        /// Bookmark numeric ID to remove
+        ///
+        /// Matches the bookmark numeric `w:id` attribute.
         #[arg(long)]
         id: Option<String>,
         /// Write modified `.docx` to a separate output path instead of overwriting the input file
@@ -4977,7 +5371,9 @@ struct MetaSetArgs {
 
 #[derive(Subcommand)]
 enum MetaCmd {
-    /// Read core.xml, app.xml, and non-Zotero custom.xml properties
+    /// Read document properties and custom metadata
+    ///
+    /// Read `docProps/core.xml`, `docProps/app.xml`, and non-Zotero `docProps/custom.xml` properties.
     Get {
         /// Path to `.docx` file
         file: PathBuf,
@@ -4985,44 +5381,18 @@ enum MetaCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Update core.xml, app.xml, and non-Zotero custom.xml properties (preserving ZOTERO_PREF_*)
+    /// Update document properties and custom metadata
+    ///
+    /// Update `docProps/core.xml`, `docProps/app.xml`, and non-Zotero `docProps/custom.xml` properties while preserving `ZOTERO_PREF_*`.
     Set(Box<MetaSetArgs>),
 }
 
 #[derive(Subcommand)]
 enum StyleCmd {
-    /// Import styles (plus transitive basedOn/link/next dependencies) and optional theme from a reference .docx
-    Import {
-        /// Path to `.docx` file
-        file: PathBuf,
-        /// Reference `.docx` file to import style definitions from
-        #[arg(long)]
-        from: PathBuf,
-        /// Style IDs or names to import (comma-separated or repeated; imports all if omitted)
-        #[arg(long, value_delimiter = ',')]
-        styles: Vec<String>,
-        /// Also copy `word/theme/theme1.xml` from `--from`
-        #[arg(long)]
-        include_theme: bool,
-        /// Overwrite existing style definitions in the target document
-        #[arg(long)]
-        overwrite: bool,
-        /// Write modified `.docx` to a separate output path instead of overwriting the input file
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        /// Simulate edits and emit the report without writing any changes to disk
-        #[arg(long)]
-        dry_run: bool,
-        /// Synchronize a live Microsoft Word window (save/close before atomic write, reopen after)
-        #[arg(long)]
-        word_sync: bool,
-        /// Require the destination file's current SHA-256 hex digest to match before writing
-        #[arg(long)]
-        if_match: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    /// Import styles and optional theme from a reference `.docx`
+    ///
+    /// Import styles (plus transitive `basedOn`/`link`/`next` dependencies) and optional `word/theme/theme1.xml` from a reference `.docx`.
+    Import(StyleImportArgs),
 }
 
 #[derive(Subcommand)]
@@ -5154,11 +5524,26 @@ fn main() -> ExitCode {
 }
 
 fn run_main() -> u8 {
-    let cli = match Cli::try_parse() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let matches = match help::command_for_args(Cli::command(), raw_args.iter().skip(1))
+        .try_get_matches_from(&raw_args)
+    {
+        Ok(matches) => matches,
+        Err(err) => {
+            let code = if err.use_stderr() {
+                EXIT_USAGE_ERROR
+            } else {
+                EXIT_OK
+            };
+            let _ = err.print();
+            return code;
+        }
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => {
             let code = if err.use_stderr() {
-                EXIT_RUNTIME_ERROR
+                EXIT_USAGE_ERROR
             } else {
                 EXIT_OK
             };
@@ -5168,7 +5553,23 @@ fn run_main() -> u8 {
     };
     CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
     CLI_NO_BACKUP.store(cli.no_backup, Ordering::Relaxed);
-    let cfg = WordxConfig::load();
+    let cfg = if cli.ignore_config || matches!(cli.command, Commands::Doctor { .. }) {
+        WordxConfig::default()
+    } else {
+        match WordxConfig::load() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                use std::io::Write;
+                let msg = err.to_string();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: {}",
+                    output::escape_terminal_multiline(&msg)
+                );
+                return EXIT_RUNTIME_ERROR;
+            }
+        }
+    };
 
     let result = match cli.command {
         Commands::New {
@@ -5753,6 +6154,7 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            FormatCmd::StyleImport(args) => args.execute(&cfg),
             FormatCmd::Clear {
                 file,
                 scope,
@@ -7514,42 +7916,10 @@ fn run_main() -> u8 {
         },
         Commands::Xref { action } => match action {
             XrefCmd::List { file, json } => cmd_xref_list(&file, json),
-            XrefCmd::Sync {
-                file,
-                update_fields_on_open,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_xref_sync(
-                &file,
-                output.as_deref(),
-                update_fields_on_open,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            XrefCmd::Sync(args) => args.execute(&cfg),
         },
         Commands::Eq { action } => match action {
-            EqCmd::Sync {
-                file,
-                numbering,
-                output,
-                track,
-                author,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_eq_sync(
-                &file,
-                output.as_deref(),
-                numbering.as_deref(),
-                track,
-                author.as_deref().unwrap_or(&cfg.author),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            EqCmd::Sync(args) => args.execute(&cfg),
             EqCmd::Link {
                 file,
                 numbering,
@@ -8109,27 +8479,7 @@ fn run_main() -> u8 {
             }
         },
         Commands::Style { action } => match action {
-            StyleCmd::Import {
-                file,
-                from,
-                styles,
-                include_theme,
-                overwrite,
-                output,
-                dry_run,
-                word_sync,
-                if_match,
-                json,
-            } => cmd_style_import(
-                &file,
-                output.as_deref(),
-                &from,
-                &styles,
-                include_theme,
-                overwrite,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            StyleCmd::Import(args) => args.execute(&cfg),
         },
         Commands::Chart { action } => match action {
             ChartCmd::List { file, json } => cmd_chart_list(&file, json),
@@ -8159,6 +8509,22 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+        },
+        Commands::Sync { action } => match action {
+            SyncCmd::Fields(args) => args.execute(&cfg),
+            SyncCmd::Frontmatter(args) => return finish_cli_result(args.execute(&cfg)),
+            SyncCmd::Tables { args } => cmd_table_sync(
+                &args.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.commit, &cfg),
+            ),
+            SyncCmd::Figures { args } => cmd_figure_sync(
+                &args.file,
+                &args.to_cmd_opts(&cfg),
+                make_commit_args(&args.commit, &cfg),
+            ),
+            SyncCmd::Xref(args) => args.execute(&cfg),
+            SyncCmd::Eq(args) => args.execute(&cfg),
         },
         Commands::SyncFields {
             file,
@@ -8190,18 +8556,26 @@ fn run_main() -> u8 {
             targets,
             paragraphs,
             check_only,
+            output_dir,
             dry_run,
+            word_sync,
             if_match,
             json,
-        } => cmd_sync_frontmatter(
-            &source,
-            &targets,
-            paragraphs,
-            check_only,
-            make_commit(dry_run, false, &cfg, if_match),
-            json,
-        ),
-        Commands::Doctor { json } => cmd_doctor(json),
+        } => {
+            return finish_cli_result(
+                cmd_sync_frontmatter(
+                    &source,
+                    &targets,
+                    paragraphs,
+                    check_only,
+                    output_dir.as_deref(),
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+                .map_err(|err| (err.exit_code(), err.to_string())),
+            );
+        }
+        Commands::Doctor { json } => cmd_doctor(json, cli.ignore_config),
         Commands::Undo {
             file,
             dry_run,
@@ -8235,8 +8609,46 @@ fn run_main() -> u8 {
             no_overwrite,
             &cfg,
         ),
+        Commands::Setup {
+            client,
+            config_path,
+            skill_dir,
+            skip_skill,
+            force,
+            dry_run,
+            json,
+            allow_dirs,
+            allow_read_dirs,
+            allow_write_dirs,
+            read_only,
+            author,
+            toolsets,
+            untrusted_fence,
+            no_overwrite,
+        } => setup_cmds::cmd_setup(setup_cmds::SetupOptions {
+            client,
+            config_path,
+            skill_dir,
+            skip_skill,
+            force,
+            no_backup: cli.no_backup,
+            dry_run,
+            json,
+            allow_dirs,
+            allow_read_dirs,
+            allow_write_dirs,
+            read_only,
+            author,
+            toolsets,
+            untrusted_fence,
+            no_overwrite,
+        }),
     };
 
+    finish_cli_result(result.map_err(|err| (classify_error_exit_code(&err), err)))
+}
+
+fn finish_cli_result(result: Result<(), (u8, String)>) -> u8 {
     match result {
         Ok(()) => {
             if let Err(err) = output::flush_stdout_ignoring_broken_pipe() {
@@ -8246,9 +8658,8 @@ fn run_main() -> u8 {
             }
             EXIT_OK
         }
-        Err(err) => {
+        Err((code, err)) => {
             use std::io::Write;
-            let code = classify_error_exit_code(&err);
             let _ = writeln!(
                 std::io::stderr(),
                 "error: {}",
@@ -8334,6 +8745,56 @@ mod tests {
                 "missing 'wordx' in {shell:?} completion"
             );
         }
+    }
+
+    #[test]
+    fn parses_ignore_config_sync_frontmatter_flags_and_documents_exit_codes() {
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                let help = cmd.render_help().to_string();
+                for code in ["0", "1", "2", "3", "4"] {
+                    assert!(
+                        help.contains(&format!("  {code}  ")),
+                        "root --help missing exit code {code}: {help}"
+                    );
+                }
+
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "--ignore-config",
+                    "sync-frontmatter",
+                    "master.docx",
+                    "ch1.docx",
+                    "ch2.docx",
+                    "--word-sync",
+                    "--output-dir",
+                    "synced_out",
+                ])
+                .unwrap();
+                assert!(cli.ignore_config);
+                match cli.command {
+                    Commands::SyncFrontmatter {
+                        source,
+                        targets,
+                        word_sync,
+                        output_dir,
+                        ..
+                    } => {
+                        assert_eq!(source, PathBuf::from("master.docx"));
+                        assert_eq!(
+                            targets,
+                            vec![PathBuf::from("ch1.docx"), PathBuf::from("ch2.docx")]
+                        );
+                        assert!(word_sync);
+                        assert_eq!(output_dir, Some(PathBuf::from("synced_out")));
+                    }
+                    _ => panic!("expected Commands::SyncFrontmatter"),
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
@@ -8442,6 +8903,110 @@ mod tests {
                         ..
                     }
                 ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn setup_cli_parses_client_overrides_and_mcp_sandbox_flags() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "--no-backup",
+                    "setup",
+                    "--client",
+                    "claude-code",
+                    "--config-path",
+                    "custom/mcp.json",
+                    "--skill-dir",
+                    "custom/skills/wordx",
+                    "--skip-skill",
+                    "--force",
+                    "--dry-run",
+                    "--json",
+                    "--allow-dir",
+                    "workspace",
+                    "--allow-read-dir",
+                    "refs",
+                    "--allow-write-dir",
+                    "out",
+                    "--read-only",
+                    "--author",
+                    "Review Bot",
+                    "--toolset",
+                    "core,cite",
+                    "--untrusted-fence",
+                    "--no-overwrite",
+                ])
+                .unwrap();
+                assert!(cli.no_backup);
+                match cli.command {
+                    Commands::Setup {
+                        client,
+                        config_path,
+                        skill_dir,
+                        skip_skill,
+                        force,
+                        dry_run,
+                        json,
+                        allow_dirs,
+                        allow_read_dirs,
+                        allow_write_dirs,
+                        read_only,
+                        author,
+                        toolsets,
+                        untrusted_fence,
+                        no_overwrite,
+                    } => {
+                        assert_eq!(client, setup_cmds::SetupClient::ClaudeCode);
+                        assert_eq!(config_path, Some(PathBuf::from("custom/mcp.json")));
+                        assert_eq!(skill_dir, Some(PathBuf::from("custom/skills/wordx")));
+                        assert!(skip_skill);
+                        assert!(force);
+                        assert!(dry_run);
+                        assert!(json);
+                        assert_eq!(allow_dirs, vec![PathBuf::from("workspace")]);
+                        assert_eq!(allow_read_dirs, vec![PathBuf::from("refs")]);
+                        assert_eq!(allow_write_dirs, vec![PathBuf::from("out")]);
+                        assert!(read_only);
+                        assert_eq!(author.as_deref(), Some("Review Bot"));
+                        assert_eq!(toolsets, vec!["core".to_string(), "cite".to_string()]);
+                        assert!(untrusted_fence);
+                        assert!(no_overwrite);
+                    }
+                    _ => panic!("expected Commands::Setup"),
+                }
+
+                for (arg, expected) in [
+                    ("claude-code", setup_cmds::SetupClient::ClaudeCode),
+                    ("cursor", setup_cmds::SetupClient::Cursor),
+                    ("antigravity", setup_cmds::SetupClient::Antigravity),
+                    ("claude-desktop", setup_cmds::SetupClient::ClaudeDesktop),
+                ] {
+                    let parsed = Cli::try_parse_from(["wordx", "setup", "--client", arg]).unwrap();
+                    assert!(!parsed.no_backup);
+                    match parsed.command {
+                        Commands::Setup {
+                            client,
+                            skip_skill,
+                            force,
+                            dry_run,
+                            json,
+                            ..
+                        } => {
+                            assert_eq!(client, expected);
+                            assert!(!skip_skill);
+                            assert!(!force);
+                            assert!(!dry_run);
+                            assert!(!json);
+                        }
+                        _ => panic!("expected Commands::Setup"),
+                    }
+                }
             })
             .unwrap()
             .join()
@@ -9760,6 +10325,246 @@ mod tests {
                     assert_eq!(largs.label.as_deref(), Some("Lbl"));
                     assert_eq!(largs.commit.output, Some(PathBuf::from("l.docx")));
                     assert!(largs.commit.dry_run && largs.json);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn help_groups_cover_every_command_exactly_once() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cmd = Cli::command();
+                let mut registered: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for group in help::HELP_GROUPS {
+                    for &name in group.commands {
+                        assert!(
+                            registered.insert(name),
+                            "command `{name}` is duplicated across help::HELP_GROUPS"
+                        );
+                    }
+                }
+
+                let actual: std::collections::HashSet<String> = cmd
+                    .get_subcommands()
+                    .map(|sub| sub.get_name().to_string())
+                    .filter(|name| name != "help")
+                    .collect();
+
+                let missing: Vec<&String> = actual
+                    .iter()
+                    .filter(|name| !registered.contains(name.as_str()))
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "Commands variants missing from help::HELP_GROUPS: {missing:?}"
+                );
+
+                let unknown: Vec<&&str> = registered
+                    .iter()
+                    .filter(|&&name| !actual.contains(name))
+                    .collect();
+                assert!(
+                    unknown.is_empty(),
+                    "Unknown command names in help::HELP_GROUPS: {unknown:?}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn root_help_is_grouped_scannable_and_free_of_ooxml_jargon() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let cmd = Cli::command();
+                let rendered = help::render_grouped_root_help(&cmd);
+
+                for group in help::HELP_GROUPS {
+                    let heading_line = format!("{}:", group.heading);
+                    assert!(
+                        rendered.contains(&heading_line),
+                        "missing workflow heading `{heading_line}` in root help:\n{rendered}"
+                    );
+                    for &name in group.commands {
+                        assert!(
+                            rendered.contains(&format!("  {name}")),
+                            "missing command `{name}` in root help:\n{rendered}"
+                        );
+                    }
+                }
+
+                let forbidden_jargon = [
+                    "<w:",
+                    "<m:",
+                    "<wps:",
+                    "<v:",
+                    "<wp:",
+                    "<mc:",
+                    "mc:Ignorable",
+                    "w:tblGrid",
+                    "w:tcW",
+                    "tblHeader",
+                    "cantSplit",
+                    "tblCellMar",
+                    "core.xml",
+                    "app.xml",
+                    "custom.xml",
+                    "numbering.xml",
+                    "styles.xml",
+                    "chart*.xml",
+                    "twips",
+                ];
+                for token in forbidden_jargon {
+                    assert!(
+                        !rendered.contains(token),
+                        "root help exposed raw OOXML jargon `{token}`:\n{rendered}"
+                    );
+                }
+
+                for line in rendered.lines() {
+                    assert!(
+                        line.chars().count() <= 80,
+                        "root help line exceeds 80 columns ({} chars): `{line}`",
+                        line.chars().count()
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn subcommand_short_help_is_plain_and_long_help_keeps_ooxml_details() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut root = Cli::command();
+
+                let checked_root_subs: &[(&str, &[&str], &[&str])] = &[
+                    ("new", &["docProps/core.xml", "dc:title"], &["docProps/core.xml", "dc:title"]),
+                    ("stats", &["<w:tbl>", "docProps/app.xml"], &["<w:tbl>", "docProps/app.xml"]),
+                    ("sdt", &["<w:sdt>", "<w:sdtPr>"], &["<w:sdt>", "<w:sdtPr>"]),
+                    ("textbox", &["<wps:txbx>", "<v:textbox>"], &["<wps:txbx>", "<v:textbox>"]),
+                    ("bookmark", &["<w:bookmarkStart>", "<w:bookmarkEnd>"], &["<w:bookmarkStart>", "<w:bookmarkEnd>"]),
+                    ("meta", &["core.xml", "app.xml", "custom.xml"], &["docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"]),
+                ];
+
+                for &(sub_name, forbidden_in_short, required_in_long) in checked_root_subs {
+                    let sub = root.find_subcommand_mut(sub_name).unwrap();
+                    let short_help = sub.render_help().to_string();
+                    let long_help = sub.render_long_help().to_string();
+
+                    for &token in forbidden_in_short {
+                        assert!(
+                            !short_help.contains(token),
+                            "short help for `{sub_name}` exposed `{token}`:\n{short_help}"
+                        );
+                    }
+                    for &token in required_in_long {
+                        assert!(
+                            long_help.contains(token),
+                            "long help for `{sub_name}` lost technical detail `{token}`:\n{long_help}"
+                        );
+                    }
+                }
+
+                let table = root.find_subcommand_mut("table").unwrap();
+                let widths = table.find_subcommand_mut("widths").unwrap();
+                let widths_short = widths.render_help().to_string();
+                let widths_long = widths.render_long_help().to_string();
+                for token in ["twips", "w:tblGrid", "w:tcW"] {
+                    assert!(
+                        !widths_short.contains(token),
+                        "short help for `table widths` exposed `{token}`:\n{widths_short}"
+                    );
+                    assert!(
+                        widths_long.contains(token),
+                        "long help for `table widths` lost `{token}`:\n{widths_long}"
+                    );
+                }
+
+                let props = table.find_subcommand_mut("props").unwrap();
+                let props_short = props.render_help().to_string();
+                let props_long = props.render_long_help().to_string();
+                for token in ["twips", "tblCellMar", "<w:tcFitText/>", "<w:tblHeader/>", "<w:cantSplit/>"] {
+                    assert!(
+                        !props_short.contains(token),
+                        "short help for `table props` exposed `{token}`:\n{props_short}"
+                    );
+                    assert!(
+                        props_long.contains(token),
+                        "long help for `table props` lost `{token}`:\n{props_long}"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn completions_include_unified_sync_and_existing_commands() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+            let bytes = render_completions(shell);
+            let script = String::from_utf8(bytes).unwrap();
+            for name in [
+                "sync",
+                "sync-fields",
+                "sync-frontmatter",
+                "format",
+                "style",
+                "table",
+                "figure",
+                "xref",
+                "eq",
+                "mcp",
+            ] {
+                assert!(
+                    script.contains(name),
+                    "missing `{name}` in {shell:?} completions"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unified_sync_frontmatter_parses_output_dir_and_word_sync_flags() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "sync",
+                    "frontmatter",
+                    "master.docx",
+                    "ch1.docx",
+                    "ch2.docx",
+                    "--word-sync",
+                    "--output-dir",
+                    "synced_out",
+                ])
+                .unwrap();
+                match cli.command {
+                    Commands::Sync {
+                        action: SyncCmd::Frontmatter(args),
+                    } => {
+                        assert_eq!(args.source, PathBuf::from("master.docx"));
+                        assert_eq!(
+                            args.targets,
+                            vec![PathBuf::from("ch1.docx"), PathBuf::from("ch2.docx")]
+                        );
+                        assert!(args.word_sync);
+                        assert_eq!(args.output_dir, Some(PathBuf::from("synced_out")));
+                    }
+                    _ => panic!("expected Commands::Sync(SyncCmd::Frontmatter)"),
                 }
             })
             .unwrap()

@@ -5,38 +5,106 @@ description: Surgical OOXML (.docx) workflow for inspecting, reading, editing wi
 
 # wordx Agent Skill
 
-Use `wordx` (CLI or `wordx mcp` stdio server) whenever reading, editing, formatting, reviewing, validating, or preparing Microsoft Word (`.docx`) documents or academic manuscripts.
+Use `wordx` (CLI or `wordx mcp` stdio server) for reading, editing, formatting, reviewing, validating, or preparing Microsoft Word (`.docx`) documents and academic manuscripts.
 
 ## Core Invariants
 
-1. **Always inspect before mutating**: Run `wordx inspect <file> --json` (or `wordx_inspect`) first to check paragraph count, `mc:Ignorable` status, citation managers in use (`zotero`, `endnote`, `mendeley`, `noteexpress`), math count, and Track Changes stats.
-2. **Preserve untouched XML & media**: Never unzip and re-serialize `word/document.xml` through a generic DOM parser; rely on `wordx` byte-span patching (guards `<w:sym>`/hyphen/hyperlink/`moveFrom` barriers), normalized ZIP deduplication on save, and pre-write gates.
-3. **Never write to `zotero.sqlite`**: Search Zotero read-only (`wordx cite search`) or use `.bib` / `.ris` files (`--bib refs.bib`).
-4. **Keep `<m:oMath>` outside `<w:ins>`/`<w:del>`**: `wordx edit` and `wordx batch` automatically split Track Changes wrappers around compiled math (`\substack`, `\boxed`, `\middle`, `\prescript`, `\mathsf`, `\limits`/`\nolimits`, `\displaystyle`, `\operatorname*`, `split`/`gather`/`smallmatrix`, nested `\mathrm`/`\mathbf`/`\boldsymbol`/`\mathit`, single-`<m:eqArr>` `#(n)`).
+1. **Always inspect before mutating**: Run `wordx inspect <file> --json` or `wordx_inspect` first to check `sha256`, `mc:Ignorable`, citation managers, math, and revisions.
+2. **Preserve untouched XML & media**: Never re-serialize `word/document.xml` through a DOM parser; rely on `wordx` byte-span patching, ZIP raw-copy passthrough, and pre-write gates.
+3. **Never write to `zotero.sqlite`**: Query Zotero read-only (`wordx cite search` / `wordx_cite_search`) or use `.bib` / `.ris` files.
+4. **Keep `<m:oMath>` outside `<w:ins>`/`<w:del>`**: `wordx edit` and `wordx batch` automatically split Track Changes wrappers around compiled math.
 
 ## Standard Workflow
 
-1. **Reconnaissance**:
-   - CLI: `wordx inspect paper.docx --json` (records package `sha256` for `--if-match` concurrency checks), `wordx read paper.docx [--para p10,p14|p20-p22|p20..p22|id:HEX|bm:NAME | --range p0..p40 | --section "Methods"] [--inline-tables] [--include-notes] [--include-comments] --view final` (use `--part all|header1|footer1|footnotes|endnotes|comments` for unified multi-story or non-body reading; `--para` is mutually exclusive with `--range`/`--section`), `wordx search paper.docx "keyword" [--section "Methods"] [--part all|header1|footer1|footnotes|endnotes|comments]`, `wordx stats paper.docx [--section "Methods"] [--body-only] [--exclude-refs] [--exclude-captions] [--exclude-sections "Appendix,Acknowledgements"] --json`, `wordx comments list paper.docx --json`, `wordx review list paper.docx [--part <part>] --json`, `wordx footnote list paper.docx --json`, `wordx link list paper.docx --json`, `wordx xref list paper.docx --json`, `wordx format sections|styles|fonts paper.docx --json`, `wordx list ls paper.docx --json`, `wordx sanitize paper.docx --inspect-only --json`
-   - MCP: `wordx_inspect`, `wordx_read` (supports `para`, `range`, `section`, `part: "all"|...`, `inline_tables`, `include_notes`, `include_comments`), `wordx_search` (supports `part: "all"` and `section`), `wordx_stats` (supports `section`, `body_only`, `exclude_refs`, `exclude_captions`, `exclude_sections`), `wordx_comments_list`, `wordx_review_list`, `wordx_table_read`, `wordx_figure_list` (with `audit: true` surfacing `FIGURE_MISSING_ALT_TEXT` & `FIGURE_MARGIN_OVERFLOW`), `wordx_format_inspect` (`action: "inspect" | "sections" | "styles" | "fonts"`), `wordx_list` (`action: "ls"`), `wordx_xref_sync`, `wordx_footnote` (`action: "list"`), `wordx_link` (`action: "list" | "check"`), `wordx_sanitize` (`inspect_only: true`); `--read-only` permits `wordx_sanitize { inspect_only: true }` and `wordx_xref_sync { action: "list" }` while blocking mutating calls; configure sandbox & session behavior with `--allow-dir`, split `--allow-read-dir` / `--allow-write-dir`, `--author "<Name>"`, `--no-overwrite`, `--toolset <core|cite|xref|review|layout|all>`, and `--untrusted-fence` for external `.docx` inputs
-2. **Surgical Edits, Comments, Notes, Tables & Formatting**:
-   - Creation & Markdown Round-Trip: `wordx new paper.docx [--from-dotx template.dotx] [--from-md draft.md] [--clear-body]` (`wordx_new` with `from_dotx`, `from_md`/`md`, or both together) creates clean `.docx` files from templates and/or Markdown with YAML frontmatter -> `docProps/core.xml` (explicit `title`/`author` override frontmatter), native footnotes, callouts, GFM task lists, pipe-table alignments, Headings 1–6, and fenced code blocks (zero trailing blank paragraph when using `--from-md` or `--from-dotx --from-md --clear-body`); `wordx edit append-md` supports the same rich Markdown features
-   - Optimistic concurrency, `--word-sync` safety & rollback: pass `--if-match <SHA256>` on any mutating CLI command (or `if_match` in MCP) to guard against external edits since inspection; pass global `--no-backup` on any subcommand to disable creating/updating `*.backup_session.docx`; `--word-sync` skips `Save()` when an open Word doc is unmodified (and warns on legacy `compatibilityMode<=11`); use `wordx undo paper.docx [--dry-run] [--if-match <SHA256>] [--word-sync] [--json]` (alias `restore-backup`) to restore from `*.backup_session.docx`
-   - Stable locators: target paragraphs by index (`--para p18`), `w14:paraId` (`--para id:1A2B3C4D`), bookmark (`--para bm:SecMethods`), `--anchor "unique text"`, comma lists (`--para p10,p13`), or inclusive ranges (`--range p1..p3` or `p1-p3`, open-ended `p10..` / `..p10`)
-   - Text edits (supports inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, `--track`, `--part ...`): `wordx edit replace-text | insert-after [--preserve-heading-props] | insert-before [--preserve-heading-props] | delete-para | append-md` (`insert-after`/`insert-before` default to body style even after Heading-styled paragraphs by stripping cloned heading `<w:pStyle>`, `<w:keepNext/>`, and `<w:outlineLvl>`; opt in with `--preserve-heading-props` / `preserve_heading_props: true`)
-   - Reviewer comments & resolution: `wordx comments add paper.docx --para p18 --target-text "phrase" --text "note" [--reply-to 1]`, `wordx comments resolve paper.docx --id 1 [--reopen]`, and multi-part `wordx comments strip` (`wordx_comments_add` / `wordx_comments_resolve`)
-   - Selective review & redline diff: `wordx review list | summary | accept | reject [--id ... | --author ...] [--part ...]`, `wordx review accept-all | reject-all [--part ...]` (spans body, notes, headers, footers and merges deleted paragraph breaks on accept), and `wordx diff old.docx new.docx -o redline.docx` (`wordx_review_accept`, `wordx_review_reject`, `wordx_diff`)
-   - Footnotes & Endnotes: `wordx footnote add | list | delete [--endnote]` (`wordx_footnote`)
-   - Hyperlinks: `wordx link list | add | update | check` (`wordx_link`)
-   - Multi-step atomic transaction: `wordx batch paper.docx --script ops.json` (prefer over shell `for` loops to save SSD writes; includes `format_text`, `format_para` with mutually exclusive `first_line`/`hanging`, `insert_after`/`insert_before` with `preserve_heading_props`, `table_props`, `append_md`, `meta_set`, `header_footer_set`, or `wordx_batch`)
-   - Tables, lists & checkboxes: `wordx table set-cell | append-row | insert-row | delete-row [--track] | convert-to-text | merge | split | widths | props [--rows 1-6] [--cols 0,2-4] [--fit-text false] [--track --author ...] | style --preset three-line [--track --author ...] | sync | reorder | link | checkbox` (tracked `<w:trPr>` row revisions and `<w:tblPrChange>`/`<w:trPrChange>`/`<w:tcPrChange>`/`<w:pPrChange>` table property revisions, reading-order unwrap, logical `grid_col` coordinates `[rXcY..cZ span=S]` + `[vMerge=...]` in `table read` matching `table set-cell --col`, `<w14:checkbox>` SDTs) and `wordx list ls | add` (`wordx_list`)
-   - Typography, styles & page layout: `wordx format text [--caps true|false|clear] [--clear-char-spacing] [--sync-numbering] [--replace-font "FROM=TO"] [--track --author ...] | para [--first-line ... | --hanging ...] [--space-before 0pt] [--space-after 6pt] [--outline-level 0..9|body|clear] [--track --author ...] | page [--track --author ...] | preset [--track --author ...] | sections | page-break | landscape | page-num | styles | fonts [--clean-unused] [-o <OUT>] [--dry-run] | style-set [--sync-numbering] | clear | toc [--levels 1-3] [--label "Extended Data Fig."] [--populate|--no-populate] [--wrap-sdt] [--harden-styles] [--update-fields-on-open] | toc-styles [--latin-font ...] [--cjk-font ...] [--levels 1-3] | bib-style [--latin-font ...] [--cjk-font ...] [--hanging-indent ...] [--size 7.5pt|六号] [--keep-next-bilingual] | clean-outline` (`--track`/`--author` or MCP `track`/`author` on `wordx_format_apply` emits opt-in `<w:rPrChange>`/`<w:pPrChange>`/`<w:sectPrChange>` property revisions and enables `<w:trackRevisions/>`; `--first-line` conflicts with `--hanging`; `--include-tables` applies to `--all`, while `--para`/`--range` already target table paragraphs; `wordx_format_apply` supports `replace_font`, `clean_unused_fonts`, `toc`, `toc_styles` with `latin_font`/`cjk_font`/`levels` e.g. `"1-3"` or `"2-4"`, `harden_bib_style` with `size`/`keep_next_bilingual`, `clean_outline`; Chinese sizes `小四`/`五号`/`六号`, `word/numbering.xml` font sync, landscape sub-ranges, pure-Rust cached TOC/TOF/LOT population, in-place refresh of existing `<w:sdt>` TOC/TOF/LOT when `--after` is omitted (`refreshed_existing`), `<w:sdt>` TOC wrapping, dot-leader TOC tab stops, `Bibliography`/`Zotero Bibliography` hanging-indent + font-size + `<w:keepNext/>` bilingual pair hardening, unused fontTable pruning, and stray `<w:outlineLvl>` cleanup)
-   - Figures, Equations & Auto Cross-Refs: `wordx figure replace | insert | props [--index|--rid|--caption] [--descr] [--title] [--width-cm|--width-pt|--width-in|--height-cm|--scale] [--allow-overflow] [--wrap] [--align] | audit [--fix-overflow] | renumber | sync | reorder | link` (PNG/JPEG/SVG with `asvg:svgBlip` + fallback raster; `audit` checks `FIGURE_MISSING_ALT_TEXT` & `FIGURE_MARGIN_OVERFLOW` with optional `--fix-overflow`; `wordx_figure_edit` actions `props` & `fix_overflow`), `wordx table sync | reorder | link`, `wordx eq sync | link`, `wordx xref sync [--update-fields-on-open]`, and `wordx sync-fields [--update-fields-on-open]` (`wordx_figure_edit`, `wordx_table_edit`, `wordx_eq_xref`, `wordx_xref_sync`); quiet-open cached-field sync is the default (no forced open-time update prompt unless `--update-fields-on-open` / `update_fields_on_open: true` is passed); supports English (`Fig. 1`, `fig1`, `Fig. S1`, `Fig. 1.2`), Chinese (`图1`, `图1-2`, `附图1`, `表1-2`, `式(1-2)`), bilingual paired captions, `--delete 1-2` chapter-scoped renumbering (`--numbering auto|flat|chapter --chapter 1`), and custom `--label Scheme`
-   - Privacy & Visual Export: `wordx sanitize paper.docx -o submit.docx [--anonymize-authors "Author"] [--strip-rsids] [--clear-update-fields]` (`wordx_sanitize { clear_update_fields: true }` strips `<w:updateFields>` in `word/settings.xml` and `w:dirty` across body, headers, footers, footnotes, and endnotes), `wordx export pdf paper.docx -o paper.pdf`, `wordx export pages paper.docx --out-dir ./pages --dpi 150`, and `wordx export md paper.docx [--section "Methods"] [--include-comments] [--extract-media ./media] -o paper.md` (`wordx_export` streams media to disk)
-3. **Citations**:
-   - Zotero SQLite (read-only, live WAL snapshot with `immutable=1` warning fallback if `-wal` cannot be snapshotted): `wordx cite db-info [--list-libraries]` (reports `WAL Snapshot`), `wordx cite search "Author Year" [--library|--group <NAME|ID>] [--list-libraries]`, `wordx cite inject ... --keys KEY1 [--library|--group <NAME|ID>]`, `wordx cite edit ... --field f0 --append-keys KEY2 [--library|--group <NAME|ID>]` (`wordx_cite_edit`; preserves `http://zotero.org/groups/<groupID>/items/<KEY>` URIs), `wordx cite bib-init` (`wordx_cite_bib_init`), `wordx cite sync-preview [--style-mode gbt7714-numeric --with-bib --bilingual --author-case upper|title]` (`wordx_cite_sync_preview`; preserves multi-para `ZOTERO_BIBL` `<w:pPr>` + `snapToGrid`, 3+-author APA disambiguation, same-author cluster collapsing, and numeric `prefix`/`label`/`locator`/`suffix`), `wordx cite sync-itemdata paper.docx --from-json items.json [--detach-stale-uris] [--detach-uris KEY1,KEY2]` (`wordx_cite_sync_preview` `action: "sync_itemdata"` with `from_json` or inline `items_json`; BOM-aware surgical `<w:instrText>` itemData sync and stale live DB URI detaching), `wordx cite import ... [--split-cjk-names] [--auto-language] [--library|--group <NAME|ID>]` (`wordx_cite_sync_preview` `action: "import"`), `wordx cite audit [--library|--group <NAME|ID>] [--check-db-uri-drift]` (flags unsplit CJK creators, placeholder PDF titles, `ZOTERO_LANGUAGE_*` BCP-47 tags, `ZOTERO_MODIFIED_LOCK`, `ZOTERO_DB_URI_DRIFT`, and `ZOTERO_BIBL_*`/`REFERENCES_*` cross-check mismatches)
-   - EndNote / `.bib` / `.ris` & Relink: `wordx cite search "Author" --bib refs.ris`, `wordx cite inject ... --bib refs.ris --keys 42 --mode endnote`, `wordx cite relink ... [--db ... | --bib ...] [--library|--group ...] [--style nature] [--dry-run]` (`wordx_cite_edit` / `wordx_cite_sync_preview` `action: "relink"` conservatively converts `(Author, Year)` and `[1]` markers to live Zotero fields), `wordx cite validate | export-bib | repair [--unwrap-track-hazards] [--harden-bib-style]` (BibLaTeX/LaTeX unescape & `.bib` export with `duplicates_collapsed` and dedup `warnings` across `--json`/stdout/stderr, Base64 `<w:fldData>` decode, unbalanced `EN.CITE` repair, safe `<w:ins>` Track Changes unwrapping, and modified-lock reporting)
-   - Journal submission: `wordx cite unlink clean.docx -o submit.docx [--json]` (strips citation fields, SDTs, `ZOTERO_BREF_*` bookmarks across body/footnotes/endnotes, and `ZOTERO_PREF_*` custom properties; `--json` reports `fields_unlinked`, `sdt_unlinked`, `bookmarks_unlinked`, `prefs_removed`, `dry_run`, `destination`, `kinds`)
-4. **Mandatory Verification**:
-   - Run `wordx validate <file> --json` (or `wordx_validate`) after every mutation to confirm well-formed XML (incl. UTF-8/UTF-16 BOM parts), intact `mc:Ignorable` namespaces, structural invariants (`[STRUCT-TC-NO-P]` `<w:tc>` trailing `<w:p>`, `[STRUCT-DELTEXT]` `<w:t>`/`<w:delText>`, `[FLD-UNBALANCED]` `<w:fldChar>` balance), `[PKG-CASE-COLLISION]` ZIP entry checks, `[MEDIA-MAGIC]` media signature verification, non-encrypted OLE2 (`EncryptedPackage` rejection), valid hyperlinks, valid citation payloads, and no Zotero Track Changes hazards; benign `word/embeddings/oleObject*.bin` parts (`ole_embeddings`) pass (`exit 0`, `ok: true`) with an advisory warning, whereas VBA/ActiveX (`word/vbaProject.bin`), dangerous rel URIs, external templates, and tracking pixels fail (`exit 2`).
-   - Run `wordx lint <file> --profile academic --json` (or `nature`) for dash, spacing, OMML, *p*-value, `FONT_MOJIBAKE`, `FIELD_UPDATE_ON_OPEN`, `FONT_PLATFORM_DRIFT`, `FMT_STRAY_OUTLINE_LVL`, `FMT_HIDDEN_ALL_CAPS`, `NUM_FONT_DESYNC`, `NUM_DUPLICATE_HEADING`, `CJK_LAYOUT_DRIFT`, `LAY_LINENUM_SUPPRESSED`, and Zotero Track Changes checks.
+### 1. Reconnaissance
+- Inspect structure and `sha256`: `wordx inspect paper.docx --json` (`wordx_inspect`, `action: "inspect" | "list_documents"`) and `wordx outline paper.docx` (`wordx_outline`).
+- Read targeted slices: `wordx read paper.docx --para p10,p14` or `--range p0..p40` or `--section "Methods"` (`wordx_read`; use `part: "all"` for headers, footers, notes, and comments).
+- Search and count: `wordx search paper.docx "term"` (`wordx_search`) and `wordx stats paper.docx --json` (`wordx_stats`).
+- Configure MCP via `wordx setup` or sandbox flags: `--allow-dir`, `--allow-read-dir`, `--allow-write-dir`, `--read-only`, `--no-overwrite`, `--author`, `--toolset`, `--untrusted-fence`.
+
+### 2. Routine Edits, Formatting & Batching
+- Target paragraphs stably by index (`p18`), `w14:paraId` (`id:1A2B3C4D`), bookmark (`bm:SecMethods`), `--anchor`, comma lists, or inclusive ranges (`p1..p3`).
+- Edit text with inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, and Track Changes (`--track` / `track: true`) via `wordx edit` or the `wordx_edit_*` MCP tools.
+- Combine multi-step edits into one atomic transaction with `wordx batch paper.docx --script ops.json` or `wordx_batch`.
+- Create or append rich Markdown (YAML frontmatter, tables, callouts, footnotes, code blocks) via `wordx new [--from-dotx] [--from-md] [--clear-body]` / `wordx_new` or `wordx edit append-md`.
+- Keep quiet-open field sync as default (`wordx sync-fields` / `wordx_xref_sync`); pass `--update-fields-on-open` only when Word should prompt on open.
+
+### 3. Concurrency Guards & Rollback
+- Pass `--if-match <SHA256>` (CLI) or `if_match` (MCP) on any mutation to prevent overwriting concurrent external edits.
+- Every live save updates a single rolling `*.backup_session.docx` (bypass with global CLI `--no-backup`).
+- **CLI rollback**: `wordx undo paper.docx [--dry-run] [--if-match <SHA256>] [--word-sync] [--json]` (alias `restore-backup`).
+- **MCP rollback (preview)**: Call `wordx_meta` (`action: "restore_backup"`, `dry_run: true`) to inspect `backup_sha256` and target digests (allowed under `--read-only`).
+- **MCP rollback (execute)**: Call `wordx_meta` (`action: "restore_backup"`, `if_match`, `word_sync`) to restore atomically and invalidate cached document state.
+
+### 4. Mandatory Verification
+- Run `wordx validate <file> --json` or `wordx_validate` after every mutation to verify XML well-formedness, `mc:Ignorable`, structural invariants, media headers, and citation payloads.
+- Run `wordx lint <file> --profile academic --json` or `wordx_lint` (also supports `nature`) to check typography, OMML math, fonts, outlines, and citation hazards.
+
+## MCP Tool Index (50 Tools by `--toolset`)
+
+### `core` (22 tools)
+- `wordx_new`: Create a clean `.docx` from blank/preset, `.dotx` template, Markdown (`from_md` / `md`), or `.dotx` + Markdown (`clear_body`).
+- `wordx_inspect`: Inspect document metadata, `sha256`, `mc:Ignorable`, citations, math, revisions (`inspect`), or list sandboxed `.docx` files (`list_documents`).
+- `wordx_outline`: Extract heading hierarchy and section structure.
+- `wordx_stats`: Compute word, character, and paragraph counts with section/reference/caption filters.
+- `wordx_read`: Read paragraphs by `para`, `range`, `section`, or `part` (`all`, headers, footers, notes, comments) in `final`, `original`, or `markup` view.
+- `wordx_search`: Search text across body, headers, footers, footnotes, endnotes, and comments.
+- `wordx_validate`: Validate OOXML well-formedness, `mc:Ignorable`, structural invariants, ZIP hygiene, media magic, and citations.
+- `wordx_lint`: Lint academic/journal typography, dashes, *p*-values, OMML math, fonts, numbering, and layout.
+- `wordx_table_read`: List or read tables with logical `grid_col` coordinates and merge metadata.
+- `wordx_math_render`: List, render, replace, delete, or insert numbered OMML equations from LaTeX.
+- `wordx_edit_replace_text`: Surgically replace text (or inspect/fill templates) with optional Track Changes.
+- `wordx_edit_insert_paragraph`: Insert paragraphs before/after a locator, split paragraphs, or append Markdown.
+- `wordx_edit_delete_paragraph`: Delete paragraphs cleanly or with Track Changes.
+- `wordx_table_edit`: Mutate table cells, rows, merges, splits, widths, styles, checkboxes, cross-refs, or convert to text.
+- `wordx_batch`: Execute multi-step mutations atomically in a single save.
+- `wordx_merge`: Merge multiple `.docx` files or split a document by heading/range.
+- `wordx_export`: Export to PDF, rendered page images (`pages`), or Markdown (`md`, with optional media extraction).
+- `wordx_list`: Inspect (`ls`), add, or restart numbered and bulleted lists (`word/numbering.xml`).
+- `wordx_sdt`: List, inspect (`get`), or update Structured Document Tags (`<w:sdt>`).
+- `wordx_bookmark`: List, add, or delete `<w:bookmarkStart>`/`<w:bookmarkEnd>` anchors.
+- `wordx_meta`: Read/update `docProps` metadata (`get`/`set`), import styles/theme (`style_import`), or roll back from session backup (`restore_backup`).
+- `wordx_chart`: List, inspect, or update DrawingML chart data and embedded `.xlsx` sheets.
+
+### `cite` (9 tools)
+- `wordx_cite_list`: List embedded citations (Zotero, EndNote, Mendeley, NoteExpress) or export `.bib`.
+- `wordx_cite_db_info`: Inspect read-only Zotero SQLite connection, WAL snapshot status, and available libraries.
+- `wordx_cite_search`: Search Zotero SQLite, Better BibTeX, `.bib`, or `.ris` libraries.
+- `wordx_cite_audit`: Audit citation health, CJK creators, BCP-47 languages, DB URI drift, and bibliography mismatches.
+- `wordx_cite_inject`: Insert live Zotero/EndNote citations into paragraphs.
+- `wordx_cite_unlink`: Unlink citations, SDTs, `ZOTERO_BREF_*` bookmarks, and `ZOTERO_PREF_*` properties for journal submission.
+- `wordx_cite_bib_init`: Initialize a live `ZOTERO_BIBL` bibliography block.
+- `wordx_cite_edit`: Edit, append, merge, remove, relink, repair, unformat, or upgrade citations.
+- `wordx_cite_sync_preview`: Sync previews, `itemData`, CSL styles, preferences, imports, relinking, and repairs.
+
+### `xref` (5 tools)
+- `wordx_figure_list`: List figures and optionally audit missing alt text or margin overflow (`audit: true`).
+- `wordx_figure_edit`: Insert, replace, resize/update props, fix overflow, renumber, sync, reorder, or link figures.
+- `wordx_xref_sync`: List or sync cross-references (`SEQ`/`REF`/`PAGEREF`) and cached fields across documents.
+- `wordx_eq_xref`: Sync/link equation cross-references, sync frontmatter, or run full cached-field sync (`sync_fields`).
+- `wordx_link`: List, check, add, or update hyperlinks across document parts.
+
+### `review` (11 tools)
+- `wordx_comments_list`: List reviewer comments and thread replies.
+- `wordx_comments_add`: Add anchored reviewer comments or thread replies.
+- `wordx_comments_resolve`: Resolve or reopen comment threads.
+- `wordx_comments_delete`: Delete individual comments or strip comments across parts.
+- `wordx_review_list`: List Track Changes revisions or produce a revision summary.
+- `wordx_review_accept`: Accept selected revisions (or export a clean copy).
+- `wordx_review_reject`: Reject selected revisions.
+- `wordx_review_accept_all`: Accept or reject all revisions across body, notes, headers, and footers.
+- `wordx_diff`: Generate a redline `.docx` diff between two document versions.
+- `wordx_footnote`: List, add, delete, convert, or configure footnotes and endnotes.
+- `wordx_sanitize`: Inspect (`inspect_only: true`) or strip metadata, authors, RSIDs, and `updateFields`/`w:dirty` flags.
+
+### `layout` (3 tools)
+- `wordx_format_inspect`: Inspect formatting, sections, styles, or fonts.
+- `wordx_format_apply`: Apply text/paragraph/page/preset/style/TOC/bibliography/font/outline/compat formatting.
+- `wordx_header_footer`: List, set, or unlink headers and footers (including odd/even and page numbers).
+
+## Detailed References
+
+Open these only when you need full CLI flag matrices, citation options, or OOXML/lint rule details:
+
+- [CLI Subcommands & Formatting Reference](references/cli-reference.md)
+- [Citations, OMML Math & Validation Reference](references/citations-and-ooxml.md)

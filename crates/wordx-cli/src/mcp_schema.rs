@@ -986,10 +986,18 @@ enum BookmarkAction {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+enum InspectAction {
+    Inspect,
+    ListDocuments,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 enum MetaAction {
     Get,
     Set,
     StyleImport,
+    RestoreBackup,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1041,11 +1049,25 @@ struct WordxNewParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WordxInspectParams {
-    /// Path to the `.docx` file to inspect.
-    file: String,
+    /// Action to perform (default: 'inspect'); use 'list_documents' to list available .docx files in allowed sandbox read roots.
+    #[serde(default)]
+    action: Option<InspectAction>,
+    /// Path to .docx file (required when action is 'inspect').
+    #[serde(default)]
+    file: Option<String>,
     /// Use streaming scanner without full `DocumentIndex` construction or citation validation.
     #[serde(default)]
     fast: Option<bool>,
+    /// Optional directory inside allowed read roots to scan when action is 'list_documents' (defaults to all allowed read roots).
+    #[serde(default)]
+    directory: Option<String>,
+    /// Scan subdirectories recursively when action is 'list_documents' (default: false).
+    #[serde(default)]
+    recursive: Option<bool>,
+    /// Maximum number of documents to return when action is 'list_documents' (default: 200, max: 1000).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3048,7 +3070,7 @@ struct WordxBookmarkParams {
 struct WordxMetaParams {
     /// Path to the `.docx` file.
     file: String,
-    /// Metadata operation (`get` reads properties, `set` updates properties, `style_import` imports styles/theme from `from`).
+    /// Metadata operation (`get` reads properties, `set` updates properties, `style_import` imports styles/theme from `from`, `restore_backup` restores from the rolling session backup).
     action: MetaAction,
     /// Document title (`dc:title`) for `action="set"`.
     #[serde(default)]
@@ -3296,7 +3318,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
         ),
         typed_tool_def::<WordxInspectParams>(
             "wordx_inspect",
-            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation).",
+            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation), or list non-lock .docx files in allowed read roots (action='list_documents').",
         ),
         typed_tool_def::<WordxOutlineParams>(
             "wordx_outline",
@@ -3484,7 +3506,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
         ),
         typed_tool_def::<WordxMetaParams>(
             "wordx_meta",
-            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), or import styles/theme from a reference .docx.",
+            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), import styles/theme from a reference .docx, or restore from the rolling session backup (*.backup_session.docx) via action='restore_backup'.",
         ),
         typed_tool_def::<WordxChartParams>(
             "wordx_chart",

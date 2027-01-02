@@ -13,7 +13,9 @@ use wordx_cite::{
     SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
 };
 use wordx_omml::{compile_latex_to_omml, lint_omml, strip_outer_math_delimiters};
-use wordx_pkg::{DocxPackage, NewDocPreset, PaperPreset, sha256_file_hex, sha256_hex};
+use wordx_pkg::{
+    DocxPackage, NewDocPreset, PaperPreset, session_backup_path, sha256_file_hex, sha256_hex,
+};
 use wordx_review::edit::{ReplaceTextOptions, edit_replace_text_detailed};
 use wordx_review::format::inspect_formatting_with_settings;
 use wordx_review::layout::list_sections_with_settings;
@@ -65,12 +67,12 @@ use crate::commands::{
     CommitOptions, LintSummary, PaginatedResult, ParaView, ReadSliceOptions, ReadView,
     StatsCliReport, apply_cite_unlink, apply_merge, apply_new, apply_new_from_dotx,
     apply_new_from_dotx_and_md, apply_new_from_md, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect_with_predecoded, apply_textbox_replace, build_inspect_report_fast,
-    build_inspect_report_from_cached, build_lint_issues_with_predecoded,
+    apply_template_inspect_with_predecoded, apply_textbox_replace, apply_undo_with_bridge,
+    build_inspect_report_fast, build_inspect_report_from_cached, build_lint_issues_with_predecoded,
     build_outline_report_with_predecoded, build_read_page_with_scope,
     build_stats_report_with_filter, build_stats_report_with_filter_predecoded,
     build_validate_report_from_cached, collect_searchable_parts, commit_package,
-    detect_package_citations_with_predecoded, open_docx_counted, paginate_items,
+    detect_package_citations_with_predecoded, is_non_lock_docx, open_docx_counted, paginate_items,
     parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
     resolve_part_path, search_docx_parts_with_scope,
 };
@@ -320,6 +322,10 @@ impl McpSandbox {
 
     pub fn has_explicit_roots(&self) -> bool {
         self.explicit_roots
+    }
+
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
     }
 
     fn is_in_roots(roots: &[PathBuf], canon: &Path) -> bool {
@@ -1858,7 +1864,11 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
                     && opt_str(args, "extract_media").is_none())
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
-        "wordx_meta" => opt_str(args, "action") != Some("get"),
+        "wordx_meta" => {
+            !(opt_str(args, "action") == Some("get")
+                || (opt_str(args, "action") == Some("restore_backup")
+                    && opt_bool(args, "dry_run", false)))
+        }
         "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
         "wordx_eq_xref" => {
             !((opt_str(args, "action") == Some("sync_frontmatter")
@@ -3591,6 +3601,228 @@ fn dispatch_tool(
     )
 }
 
+const DEFAULT_LIST_DOCUMENTS_LIMIT: usize = 200;
+const MAX_LIST_DOCUMENTS_LIMIT: usize = 1000;
+const MAX_LIST_DOCUMENTS_SCANNED_ENTRIES: usize = 20_000;
+const MAX_LIST_DOCUMENTS_DEPTH: usize = 32;
+
+#[derive(Debug, Serialize)]
+struct ListedDocument {
+    path: String,
+    filename: String,
+    size_bytes: u64,
+    modified: Option<String>,
+}
+
+fn list_mcp_documents(args: &Value, sandbox: &McpSandbox) -> Result<Value, String> {
+    list_mcp_documents_with_caps(
+        args,
+        sandbox,
+        MAX_LIST_DOCUMENTS_SCANNED_ENTRIES,
+        MAX_LIST_DOCUMENTS_DEPTH,
+    )
+}
+
+fn list_mcp_documents_with_caps(
+    args: &Value,
+    sandbox: &McpSandbox,
+    max_scanned_entries: usize,
+    max_depth: usize,
+) -> Result<Value, String> {
+    let recursive = opt_bool_strict(args, "recursive")?.unwrap_or(false);
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => DEFAULT_LIST_DOCUMENTS_LIMIT,
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(
+                    "invalid 'limit' (expected positive integer between 1 and 1000)".to_string(),
+                );
+            };
+            if n == 0 {
+                return Err(
+                    "invalid 'limit' (expected positive integer between 1 and 1000)".to_string(),
+                );
+            }
+            usize::try_from(n)
+                .unwrap_or(MAX_LIST_DOCUMENTS_LIMIT)
+                .min(MAX_LIST_DOCUMENTS_LIMIT)
+        }
+    };
+
+    let explicit_dir = match args.get("directory") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err("invalid 'directory' (must not be empty)".to_string());
+            }
+            Some(s.as_str())
+        }
+        Some(_) => return Err("invalid 'directory' (expected string)".to_string()),
+    };
+
+    let scan_roots: Vec<PathBuf> = if let Some(dir_raw) = explicit_dir {
+        let canon = sandbox.check_read_path(Path::new(dir_raw))?;
+        let display = wordx_cite::redact_home_path(&canon.display().to_string());
+        let meta = fs::metadata(&canon).map_err(|e| format!("cannot access '{display}': {e}"))?;
+        if !meta.is_dir() {
+            return Err(format!("directory '{display}' is not a directory"));
+        }
+        vec![canon]
+    } else {
+        let roots = sandbox.read_roots();
+        if roots.is_empty() {
+            return Err("access denied: no readable MCP sandbox directory configured".to_string());
+        }
+        roots.to_vec()
+    };
+
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut reported_roots: Vec<String> = Vec::with_capacity(scan_roots.len());
+
+    for root in scan_roots {
+        if fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+            reported_roots.push(wordx_cite::redact_home_path(&root.display().to_string()));
+            if visited_dirs.insert(root.clone()) {
+                queue.push_back((root, 0));
+            }
+        }
+    }
+
+    let mut top_docs: BTreeMap<String, ListedDocument> = BTreeMap::new();
+    let mut truncated = false;
+    let mut scanned_entries: usize = 0;
+    let is_explicit = explicit_dir.is_some();
+
+    'walk: while let Some((dir, depth)) = queue.pop_front() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if is_explicit && depth == 0 => {
+                let display = wordx_cite::redact_home_path(&dir.display().to_string());
+                return Err(format!("failed reading directory '{display}': {e}"));
+            }
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if scanned_entries >= max_scanned_entries {
+                truncated = true;
+                break 'walk;
+            }
+            scanned_entries += 1;
+
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let entry_path = entry.path();
+
+            let (canon_path, meta) = if ft.is_dir() {
+                if recursive {
+                    if depth >= max_depth {
+                        truncated = true;
+                    } else if let Ok(canon_dir) = sandbox.check_read_path(&entry_path)
+                        && visited_dirs.insert(canon_dir.clone())
+                    {
+                        queue.push_back((canon_dir, depth + 1));
+                    }
+                }
+                continue;
+            } else if ft.is_file() {
+                if !is_non_lock_docx(&entry_path) {
+                    continue;
+                }
+                let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
+                    continue;
+                };
+                if !is_non_lock_docx(&canon_path) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&canon_path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                (canon_path, meta)
+            } else if ft.is_symlink() {
+                if !recursive && !is_non_lock_docx(&entry_path) {
+                    continue;
+                }
+                let Ok(canon_path) = sandbox.check_read_path(&entry_path) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(&canon_path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if recursive {
+                        if depth >= max_depth {
+                            truncated = true;
+                        } else if visited_dirs.insert(canon_path.clone()) {
+                            queue.push_back((canon_path, depth + 1));
+                        }
+                    }
+                    continue;
+                }
+                if !meta.is_file()
+                    || !is_non_lock_docx(&entry_path)
+                    || !is_non_lock_docx(&canon_path)
+                {
+                    continue;
+                }
+                (canon_path, meta)
+            } else {
+                continue;
+            };
+
+            if !seen_files.insert(canon_path.clone()) {
+                continue;
+            }
+            let path_key = canon_path.display().to_string();
+            let filename = canon_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| wordx_review::time_util::format_unix_secs_iso8601(d.as_secs()));
+            let doc = ListedDocument {
+                path: path_key.clone(),
+                filename,
+                size_bytes: meta.len(),
+                modified,
+            };
+            if top_docs.len() < limit {
+                top_docs.insert(path_key, doc);
+            } else {
+                truncated = true;
+                let should_replace = top_docs
+                    .last_key_value()
+                    .is_some_and(|(max_key, _)| &path_key < max_key);
+                if should_replace {
+                    top_docs.pop_last();
+                    top_docs.insert(path_key, doc);
+                }
+            }
+        }
+    }
+
+    let documents: Vec<ListedDocument> = top_docs.into_values().collect();
+    let count = documents.len();
+    Ok(json!({
+        "action": "list_documents",
+        "roots": reported_roots,
+        "recursive": recursive,
+        "limit": limit,
+        "count": count,
+        "truncated": truncated,
+        "documents": documents,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_tool_with_opts(
     name: &str,
@@ -3728,24 +3960,42 @@ fn dispatch_tool_with_opts(
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_inspect" => {
-            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            if opt_bool(args, "fast", false) {
-                let rep = build_inspect_report_fast(&file)?;
-                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            let action = match args.get("action") {
+                None | Some(Value::Null) => "inspect",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(
+                        "invalid 'action' for wordx_inspect (expected string: inspect|list_documents)"
+                            .to_string(),
+                    );
+                }
+            };
+            match action {
+                "inspect" => {
+                    let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+                    if opt_bool(args, "fast", false) {
+                        let rep = build_inspect_report_fast(&file)?;
+                        return serde_json::to_value(rep).map_err(|e| e.to_string());
+                    }
+                    let cached = doc_cache.get_or_load(&file)?;
+                    if let Some(val) = cached.inspect_report.get() {
+                        return Ok(val.clone());
+                    }
+                    let rep = build_inspect_report_from_cached(
+                        &file,
+                        &cached.pkg,
+                        &cached.doc_xml,
+                        &cached.doc_index,
+                    )?;
+                    let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+                    doc_cache.cache_inspect_report(&cached, val.clone());
+                    Ok(val)
+                }
+                "list_documents" => list_mcp_documents(args, sandbox),
+                other => Err(format!(
+                    "unknown action '{other}' for wordx_inspect (expected inspect|list_documents)"
+                )),
             }
-            let cached = doc_cache.get_or_load(&file)?;
-            if let Some(val) = cached.inspect_report.get() {
-                return Ok(val.clone());
-            }
-            let rep = build_inspect_report_from_cached(
-                &file,
-                &cached.pkg,
-                &cached.doc_xml,
-                &cached.doc_index,
-            )?;
-            let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-            doc_cache.cache_inspect_report(&cached, val.clone());
-            Ok(val)
         }
         "wordx_outline" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -8995,15 +9245,17 @@ fn dispatch_tool_with_opts(
             }
         }
         "wordx_meta" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let raw_file = Path::new(req_str(args, "file")?);
             let action = req_str(args, "action")?;
             match action {
                 "get" => {
+                    let input = sandbox.check_read_path(raw_file)?;
                     let cached = doc_cache.get_or_load(&input)?;
                     let rep = apply_meta_get(&cached.pkg)?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "set" => {
+                    let input = sandbox.check_read_path(raw_file)?;
                     let mut ctx = McpMutationCtx::open_checked(
                         input,
                         args,
@@ -9043,6 +9295,7 @@ fn dispatch_tool_with_opts(
                     )
                 }
                 "style_import" => {
+                    let input = sandbox.check_read_path(raw_file)?;
                     let from_path = sandbox.check_read_path(Path::new(req_str(args, "from")?))?;
                     let mut ctx = McpMutationCtx::open_checked(
                         input,
@@ -9081,8 +9334,37 @@ fn dispatch_tool_with_opts(
                     )?;
                     ctx.commit_report(rep, false, write_hashes)
                 }
+                "restore_backup" => {
+                    if opt_str(args, "output").is_some_and(|s| !s.is_empty()) {
+                        return Err(
+                            "wordx_meta action 'restore_backup' restores 'file' in-place and does not accept 'output'"
+                                .to_string(),
+                        );
+                    }
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let if_match = opt_str(args, "if_match");
+                    let word_sync = opt_bool(args, "word_sync", false);
+
+                    let target = if dry_run {
+                        sandbox.check_dry_run_output_path(raw_file)?
+                    } else {
+                        sandbox.check_write_path(raw_file)?
+                    };
+
+                    let backup_path = session_backup_path(&target);
+                    if backup_path.symlink_metadata().is_ok() {
+                        sandbox.check_read_path(&backup_path)?;
+                    }
+
+                    let rep = apply_undo_with_bridge(&target, if_match, dry_run, word_sync, None)?;
+                    *write_hashes = Some(WriteHashes {
+                        sha256_before: rep.target_sha256_before.clone(),
+                        sha256_after: rep.target_sha256_after.clone(),
+                    });
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 other => Err(format!(
-                    "unknown wordx_meta action '{other}' (expected get|set|style_import)"
+                    "unknown wordx_meta action '{other}' (expected get|set|style_import|restore_backup)"
                 )),
             }
         }
@@ -24376,6 +24658,600 @@ mod tests {
             .read_part_string("word/styles.xml")
             .unwrap();
         assert!(legacy_styles.contains(r#"w:val="FF0000""#));
+    }
+
+    #[test]
+    fn wordx_meta_restore_backup_dry_run_live_if_match_cache_and_read_only() {
+        let dir_guard = crate::config::TempDirGuard::create_unique("mcp_restore_backup");
+        let dir = dir_guard.path().to_path_buf();
+        let doc_path = dir.join("paper.docx");
+        let doc_s = doc_path.display().to_string();
+
+        let cfg = WordxConfig {
+            session_backup: true,
+            ..WordxConfig::default()
+        };
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let opts = McpOptions::default();
+
+        // 1. Create document, inspect original sha256, and perform a mutation so a rolling
+        //    *.backup_session.docx is created with the original content.
+        let setup_reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &doc_s, "md": "Original paragraph text." } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &doc_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &doc_s, "para": "p0", "old": "Original", "new": "Mutated" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &doc_s } }
+            }),
+        );
+        let mut setup_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(setup_reqs.as_bytes()),
+            &mut setup_out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let setup_lines: Vec<Value> = String::from_utf8(setup_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(setup_lines.len(), 4);
+        for resp in &setup_lines {
+            assert_eq!(resp["result"]["isError"], false, "setup failed: {resp}");
+        }
+        let original_inspect: Value = serde_json::from_str(
+            setup_lines[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mutated_inspect: Value = serde_json::from_str(
+            setup_lines[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let orig_sha = original_inspect["sha256"].as_str().unwrap().to_string();
+        let mutated_sha = mutated_inspect["sha256"].as_str().unwrap().to_string();
+        assert_ne!(orig_sha, mutated_sha);
+
+        // 2. Under --read-only: dry_run=true succeeds and reports digests; dry_run=false is denied.
+        let ro_sandbox = McpSandbox::new(std::slice::from_ref(&dir), true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "dry_run": false } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let ro_lines: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            ro_lines[0]["result"]["isError"], false,
+            "ro dry_run: {}",
+            ro_lines[0]
+        );
+        let dry_rep: Value = serde_json::from_str(
+            ro_lines[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dry_rep["dry_run"], true);
+        assert_eq!(dry_rep["backup_sha256"], orig_sha);
+        assert_eq!(dry_rep["target_sha256_before"], mutated_sha);
+        assert!(dry_rep["target_sha256_after"].is_null());
+        assert_eq!(dry_rep["word_reopened"], false);
+        assert!(dry_rep["backup_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            ro_lines[1]["result"]["isError"], true,
+            "ro live must fail: {}",
+            ro_lines[1]
+        );
+
+        // 3. Split read-only dir vs write dir: live restore on read-only dir is blocked by sandbox.
+        let write_only_guard =
+            crate::config::TempDirGuard::create_unique("mcp_restore_write_other");
+        let split_sandbox = McpSandbox::new_split(
+            &[],
+            std::slice::from_ref(&dir),
+            std::slice::from_ref(&write_only_guard.path().to_path_buf()),
+            false,
+        )
+        .unwrap();
+        let split_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup" } }
+            })
+        );
+        let mut split_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(split_req.as_bytes()),
+            &mut split_out,
+            &split_sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let split_resp: Value =
+            serde_json::from_str(String::from_utf8(split_out).unwrap().trim()).unwrap();
+        assert_eq!(split_resp["result"]["isError"], true, "{split_resp}");
+        assert_eq!(
+            split_resp["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+
+        // 3b. Under --no-overwrite: live restore_backup is denied while dry_run=true is allowed.
+        let no_overwrite_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let no_overwrite_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup" } }
+            }),
+        );
+        let mut no_overwrite_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(no_overwrite_reqs.as_bytes()),
+            &mut no_overwrite_out,
+            &sandbox,
+            &no_overwrite_opts,
+            &cfg,
+        )
+        .unwrap();
+        let no_overwrite_lines: Vec<Value> = String::from_utf8(no_overwrite_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            no_overwrite_lines[0]["result"]["isError"], false,
+            "no-overwrite dry_run should succeed: {}",
+            no_overwrite_lines[0]
+        );
+        assert_eq!(
+            no_overwrite_lines[1]["result"]["isError"], true,
+            "no-overwrite live restore must fail: {}",
+            no_overwrite_lines[1]
+        );
+        assert_eq!(
+            no_overwrite_lines[1]["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert!(
+            no_overwrite_lines[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--no-overwrite"),
+            "expected --no-overwrite error, got: {}",
+            no_overwrite_lines[1]
+        );
+
+        // 4. Same MCP session: prime doc_cache with wordx_read (sees "Mutated"), fail on wrong
+        //    if_match, succeed on matching if_match, and verify doc_cache was invalidated so the
+        //    next wordx_read returns "Original".
+        let bad_sha = "0".repeat(64);
+        let live_reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &doc_s, "action": "restore_backup", "if_match": &mutated_sha, "word_sync": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+        );
+        let mut live_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(live_reqs.as_bytes()),
+            &mut live_out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let live_lines: Vec<Value> = String::from_utf8(live_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(live_lines.len(), 4);
+        assert!(
+            live_lines[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Mutated")
+        );
+        assert_eq!(live_lines[1]["result"]["isError"], true);
+        assert_eq!(
+            live_lines[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
+        assert_eq!(
+            live_lines[2]["result"]["isError"], false,
+            "live restore: {}",
+            live_lines[2]
+        );
+        let live_rep: Value = serde_json::from_str(
+            live_lines[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(live_rep["dry_run"], false);
+        assert_eq!(live_rep["backup_sha256"], orig_sha);
+        assert_eq!(live_rep["target_sha256_before"], mutated_sha);
+        assert_eq!(live_rep["target_sha256_after"], orig_sha);
+        assert_eq!(live_rep["sha256_before"], mutated_sha);
+        assert_eq!(live_rep["sha256_after"], orig_sha);
+        assert_eq!(live_rep["word_reopened"], false);
+        assert!(
+            live_lines[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Original"),
+            "cache must be invalidated after live restore: {}",
+            live_lines[3]
+        );
+    }
+
+    #[test]
+    fn skill_doc_covers_all_mcp_tools_and_line_budget() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50, "MCP tool ceiling must remain exactly 50");
+
+        let skill_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("skills")
+            .join("wordx")
+            .join("SKILL.md");
+        let content = fs::read_to_string(&skill_path).unwrap_or_else(|e| {
+            panic!("failed to read {}: {e}", skill_path.display());
+        });
+
+        let mut missing = Vec::new();
+        for def in defs {
+            let name = def["name"].as_str().unwrap();
+            let token = format!("`{name}`");
+            if !content.contains(&token) {
+                missing.push(name.to_string());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "skills/wordx/SKILL.md is missing MCP tool(s): {}",
+            missing.join(", ")
+        );
+
+        let mut over_budget = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let is_bullet = trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.split_once(". ").is_some_and(|(num, _)| {
+                    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+                });
+            if is_bullet && line.chars().count() > 200 {
+                over_budget.push(format!(
+                    "line {} ({} chars): {}",
+                    idx + 1,
+                    line.chars().count(),
+                    trimmed
+                ));
+            }
+        }
+        assert!(
+            over_budget.is_empty(),
+            "skills/wordx/SKILL.md has prose bullet(s) exceeding 200 characters:\n{}",
+            over_budget.join("\n")
+        );
+    }
+
+    #[test]
+    fn mcp_wordx_inspect_list_documents_discovers_sandboxed_docx_and_enforces_limits() {
+        let _root_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_root");
+        let root = _root_guard.path().to_path_buf();
+        let sub = root.join("chapters");
+        let nested = sub.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_outside");
+        let outside = _outside_guard.path().to_path_buf();
+        fs::create_dir_all(&outside).unwrap();
+
+        let doc_a = root.join("alpha.docx");
+        let doc_b = root.join("beta.DOCX");
+        let lock_file = root.join("~$alpha.docx");
+        let non_docx = root.join("notes.txt");
+        let sub_doc = sub.join("ch1.docx");
+        let nested_doc = nested.join("ch2.docx");
+        let outside_doc = outside.join("secret.docx");
+
+        fs::write(&doc_a, b"alpha-docx-content").unwrap();
+        fs::write(&doc_b, b"beta").unwrap();
+        fs::write(&lock_file, b"lock").unwrap();
+        fs::write(&non_docx, b"notes").unwrap();
+        fs::write(&sub_doc, b"chapter1").unwrap();
+        fs::write(&nested_doc, b"chapter2").unwrap();
+        fs::write(&outside_doc, b"outside").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_doc, root.join("escape_file.docx")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(&root, nested.join("loop_root")).unwrap();
+        }
+
+        let sandbox_ro = McpSandbox::new(std::slice::from_ref(&root), true).unwrap();
+        let cfg = WordxConfig::default();
+
+        let call = |sandbox: &McpSandbox, arguments: Value| -> Value {
+            let req = format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "wordx_inspect", "arguments": arguments }
+                })
+            );
+            let mut out = Vec::new();
+            run_mcp_server(Cursor::new(req.as_bytes()), &mut out, sandbox, &cfg).unwrap();
+            serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap()
+        };
+
+        let parse_ok = |resp: &Value| -> Value {
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Default root listing (non-recursive) in --read-only mode excludes ~$ lock files,
+        //    non-.docx files, and symlink escapes pointing outside read_roots.
+        let resp_default = call(&sandbox_ro, json!({ "action": "list_documents" }));
+        let sc = parse_ok(&resp_default);
+        assert_eq!(sc["action"], "list_documents");
+        assert_eq!(sc["recursive"], false);
+        assert_eq!(sc["truncated"], false);
+        let docs = sc["documents"].as_array().unwrap();
+        assert_eq!(
+            docs.len(),
+            2,
+            "expected only alpha.docx and beta.DOCX: {sc}"
+        );
+        assert_eq!(sc["count"], 2);
+        assert_eq!(docs[0]["filename"], "alpha.docx");
+        assert_eq!(docs[0]["size_bytes"], 18);
+        assert!(
+            docs[0]["modified"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.len() == 20),
+            "expected ISO-8601 UTC modified timestamp: {sc}"
+        );
+        assert_eq!(docs[1]["filename"], "beta.DOCX");
+        assert_eq!(docs[1]["size_bytes"], 4);
+
+        // 2. Explicit subdirectory listing (non-recursive).
+        let resp_sub = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": sub.display().to_string()
+            }),
+        );
+        let sub_sc = parse_ok(&resp_sub);
+        let sub_docs = sub_sc["documents"].as_array().unwrap();
+        assert_eq!(sub_docs.len(), 1);
+        assert_eq!(sub_docs[0]["filename"], "ch1.docx");
+
+        // 3. Recursive listing finds nested documents, terminates cleanly on symlink loop,
+        //    and still skips symlink escapes outside read_roots.
+        let resp_rec = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "recursive": true
+            }),
+        );
+        let rec_sc = parse_ok(&resp_rec);
+        assert_eq!(rec_sc["recursive"], true);
+        assert_eq!(rec_sc["truncated"], false);
+        let rec_docs = rec_sc["documents"].as_array().unwrap();
+        let rec_names: Vec<&str> = rec_docs
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            rec_names,
+            vec!["alpha.docx", "beta.DOCX", "ch1.docx", "ch2.docx"]
+        );
+
+        // 4. Limit caps output deterministically and sets truncated = true.
+        let resp_lim = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "recursive": true,
+                "limit": 2
+            }),
+        );
+        let lim_sc = parse_ok(&resp_lim);
+        assert_eq!(lim_sc["limit"], 2);
+        assert_eq!(lim_sc["count"], 2);
+        assert_eq!(lim_sc["truncated"], true);
+        let lim_names: Vec<&str> = lim_sc["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(lim_names, vec!["alpha.docx", "beta.DOCX"]);
+
+        // 5. Regular file passed as directory returns a clear error.
+        let resp_file = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": doc_a.display().to_string()
+            }),
+        );
+        assert_eq!(resp_file["result"]["isError"], true, "{resp_file}");
+        assert!(
+            resp_file["result"]["structuredContent"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("is not a directory"),
+            "{resp_file}"
+        );
+
+        // 6. Directory outside allowed read roots is rejected with PATH_DENIED.
+        let resp_out = call(
+            &sandbox_ro,
+            json!({
+                "action": "list_documents",
+                "directory": outside.display().to_string()
+            }),
+        );
+        assert_eq!(resp_out["result"]["isError"], true, "{resp_out}");
+        assert_eq!(
+            resp_out["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{resp_out}"
+        );
+
+        // 7. Symlink directory pointing outside allowed read roots is rejected with PATH_DENIED.
+        #[cfg(unix)]
+        {
+            let resp_sym_dir = call(
+                &sandbox_ro,
+                json!({
+                    "action": "list_documents",
+                    "directory": root.join("escape_dir").display().to_string()
+                }),
+            );
+            assert_eq!(resp_sym_dir["result"]["isError"], true, "{resp_sym_dir}");
+            assert_eq!(
+                resp_sym_dir["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{resp_sym_dir}"
+            );
+        }
+
+        // 8. Unknown action returns INVALID_SELECTOR; 50-tool ceiling is preserved.
+        let resp_unknown = call(&sandbox_ro, json!({ "action": "unknown_mode" }));
+        assert_eq!(resp_unknown["result"]["isError"], true, "{resp_unknown}");
+        assert_eq!(
+            resp_unknown["result"]["structuredContent"]["code"], "INVALID_SELECTOR",
+            "{resp_unknown}"
+        );
+        assert_eq!(tool_definitions().len(), 50);
+    }
+
+    #[test]
+    fn mcp_wordx_inspect_list_documents_enforces_scan_and_depth_caps() {
+        let _root_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_list_docs_caps");
+        let root = _root_guard.path().to_path_buf();
+        let d1 = root.join("d1");
+        let d2 = d1.join("d2");
+        let d3 = d2.join("d3");
+        fs::create_dir_all(&d3).unwrap();
+
+        fs::write(root.join("level0.docx"), b"l0").unwrap();
+        fs::write(d1.join("level1.docx"), b"l1").unwrap();
+        fs::write(d2.join("level2.docx"), b"l2").unwrap();
+        fs::write(d3.join("level3.docx"), b"l3").unwrap();
+        for idx in 0..6 {
+            fs::write(root.join(format!("noise_{idx}.txt")), b"txt").unwrap();
+        }
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&root), true).unwrap();
+        let args = json!({ "recursive": true, "limit": 100 });
+
+        // 1. Entry scan cap stops the walk early and sets truncated = true even when count < limit.
+        let entry_capped = list_mcp_documents_with_caps(&args, &sandbox, 3, 32).unwrap();
+        assert_eq!(entry_capped["truncated"], true, "{entry_capped}");
+        assert!(
+            entry_capped["count"].as_u64().unwrap() < 4,
+            "entry scan cap should stop before discovering all 4 docx files: {entry_capped}"
+        );
+
+        // 2. Depth cap stops descending beyond max_depth and sets truncated = true.
+        let depth_capped = list_mcp_documents_with_caps(&args, &sandbox, 1000, 2).unwrap();
+        assert_eq!(depth_capped["truncated"], true, "{depth_capped}");
+        let depth_names: Vec<&str> = depth_capped["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            depth_names,
+            vec!["level2.docx", "level1.docx", "level0.docx"]
+        );
+
+        // 3. Sufficient caps discover all 4 documents with truncated = false and redacted roots.
+        let uncapped = list_mcp_documents_with_caps(&args, &sandbox, 1000, 3).unwrap();
+        assert_eq!(uncapped["truncated"], false, "{uncapped}");
+        let all_names: Vec<&str> = uncapped["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["filename"].as_str())
+            .collect();
+        assert_eq!(
+            all_names,
+            vec!["level3.docx", "level2.docx", "level1.docx", "level0.docx"]
+        );
+        let expected_root =
+            wordx_cite::redact_home_path(&sandbox.read_roots()[0].display().to_string());
+        assert_eq!(uncapped["roots"], json!([expected_root]));
     }
 
     #[test]
