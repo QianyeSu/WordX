@@ -117,15 +117,16 @@
       'cmp.liveOnly': 'Live only',
       'eye.quickstart': '06 / QUICKSTART',
       'eye.quickstartMeta': 'NPM · HOMEBREW · CARGO · MCP',
-      'qs.title': 'Install in seconds. <span class="accent">Deploy anywhere.</span>',
-      'qs.lead': 'Prebuilt single-file binaries for macOS, Linux, and Windows, plus zero-build static documentation.',
-      'qs.pkgHead': 'CLI BINARY &amp; MCP SERVER',
-      'qs.installRegion': 'npm global install command',
-      'qs.altLabel': 'HOMEBREW · CARGO · SANDBOXED MCP',
-      'qs.resHead': 'STATIC HOSTING &amp; RESOURCES',
-      'qs.rtd': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.',
-      'qs.cf': 'Framework preset <code>None</code>, output directory <code>docs</code>.',
-      'qs.vc': 'Set Root Directory to <code>docs</code> with zero build command.',
+      'qs.title': 'Install in seconds. <span class="accent">Run anywhere.</span>',
+      'qs.lead': 'Prebuilt single-file binaries for macOS, Linux, and Windows, plus a sandboxed stdio MCP server.',
+      'qs.pkgHead': 'INSTALL CLI',
+      'qs.tabNpm': 'NPM',
+      'qs.tabHomebrew': 'HOMEBREW',
+      'qs.tabCargo': 'CARGO',
+      'qs.installRegion': 'CLI install command',
+      'qs.verifyLabel': 'VERIFY INSTALL',
+      'qs.mcpHead': 'SANDBOXED MCP SERVER',
+      'qs.mcpLabel': 'STDIO SERVER · SCOPED ROOTS',
       'qs.docsBtn': 'READ THE DOCS ↗',
       'qs.repoBtn': 'GITHUB REPO ↗',
       'qs.archBtn': 'ARCHITECTURE ↗',
@@ -146,17 +147,24 @@
       'a11y.heroStage': 'Interactive live manuscript preview',
       'a11y.stagePresets': 'Hero preview presets',
       'a11y.codeTabs': 'Reference workflow examples',
+      'a11y.installTabs': 'Package manager',
       'a11y.scrollControls': 'Page scroll controls',
       'a11y.sectionShortcuts': 'Section shortcuts',
       'a11y.scrollRuler': 'Page scroll ruler',
       'a11y.themeToggle': 'Toggle color theme',
       'a11y.copyCode': 'Copy reference workflow commands',
-      'a11y.copyInstall': 'Copy npm install command',
-      'a11y.copyAlt': 'Copy Homebrew, Cargo, and MCP commands',
+      'a11y.copyInstallNpm': 'Copy npm install command',
+      'a11y.copyInstallHomebrew': 'Copy Homebrew install command',
+      'a11y.copyInstallCargo': 'Copy Cargo install command',
+      'a11y.copyVerify': 'Copy verify install command',
+      'a11y.copyMcp': 'Copy sandboxed MCP server command',
       'a11y.copied': 'Copied to clipboard.',
       'a11y.copiedCode': 'Reference workflow commands copied to clipboard.',
-      'a11y.copiedInstall': 'npm install command copied to clipboard.',
-      'a11y.copiedAlt': 'Homebrew, Cargo, and MCP commands copied to clipboard.',
+      'a11y.copiedInstallNpm': 'npm install command copied to clipboard.',
+      'a11y.copiedInstallHomebrew': 'Homebrew install command copied to clipboard.',
+      'a11y.copiedInstallCargo': 'Cargo install command copied to clipboard.',
+      'a11y.copiedVerify': 'Verify install command copied to clipboard.',
+      'a11y.copiedMcp': 'Sandboxed MCP server command copied to clipboard.',
       'a11y.themeDark': 'Dark color theme enabled.',
       'a11y.themeLight': 'Light color theme enabled.',
       'a11y.langEn': 'Language switched to English.',
@@ -263,15 +271,16 @@
       'cmp.liveOnly': '仅实时会话',
       'eye.quickstart': '06 / 快速开始',
       'eye.quickstartMeta': 'NPM · HOMEBREW · CARGO · MCP',
-      'qs.title': '几秒安装就绪，<span class="accent">随处静态托管。</span>',
-      'qs.lead': '提供 macOS、Linux 与 Windows 单文件预编译二进制，并内置零构建静态文档站。',
-      'qs.pkgHead': 'CLI 二进制与 MCP 服务',
-      'qs.installRegion': 'npm 全局安装命令',
-      'qs.altLabel': 'HOMEBREW · CARGO · 沙箱化 MCP',
-      'qs.resHead': '静态托管与仓库资源',
-      'qs.rtd': '已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 自动发布 <code>docs/</code>。',
-      'qs.cf': 'Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
-      'qs.vc': '将 Root Directory 设为 <code>docs</code>，零构建命令直接上线。',
+      'qs.title': '几秒安装就绪，<span class="accent">随处运行。</span>',
+      'qs.lead': '提供 macOS、Linux 与 Windows 单文件预编译二进制，并内置读写隔离的 stdio MCP 服务。',
+      'qs.pkgHead': '安装 CLI',
+      'qs.tabNpm': 'NPM',
+      'qs.tabHomebrew': 'HOMEBREW',
+      'qs.tabCargo': 'CARGO',
+      'qs.installRegion': 'CLI 安装命令',
+      'qs.verifyLabel': '验证安装',
+      'qs.mcpHead': '沙箱化 MCP 服务',
+      'qs.mcpLabel': 'STDIO 服务 · 读写隔离根目录',
       'qs.docsBtn': '阅读文档 ↗',
       'qs.repoBtn': 'GITHUB 仓库 ↗',
       'qs.archBtn': '架构说明 ↗',
@@ -292,17 +301,24 @@
       'a11y.heroStage': '交互式手稿实时预览',
       'a11y.stagePresets': '实时预览预设',
       'a11y.codeTabs': '参考工作流示例',
+      'a11y.installTabs': '包管理器选择',
       'a11y.scrollControls': '页面滚动控制',
       'a11y.sectionShortcuts': '章节快捷导航',
       'a11y.scrollRuler': '页面滚动标尺',
       'a11y.themeToggle': '切换深浅色主题',
       'a11y.copyCode': '复制参考工作流命令',
-      'a11y.copyInstall': '复制 npm 安装命令',
-      'a11y.copyAlt': '复制 Homebrew、Cargo 与 MCP 命令',
+      'a11y.copyInstallNpm': '复制 npm 安装命令',
+      'a11y.copyInstallHomebrew': '复制 Homebrew 安装命令',
+      'a11y.copyInstallCargo': '复制 Cargo 安装命令',
+      'a11y.copyVerify': '复制验证安装命令',
+      'a11y.copyMcp': '复制沙箱化 MCP 启动命令',
       'a11y.copied': '已复制到剪贴板。',
       'a11y.copiedCode': '参考工作流命令已复制到剪贴板。',
-      'a11y.copiedInstall': 'npm 安装命令已复制到剪贴板。',
-      'a11y.copiedAlt': 'Homebrew、Cargo 与 MCP 命令已复制到剪贴板。',
+      'a11y.copiedInstallNpm': 'npm 安装命令已复制到剪贴板。',
+      'a11y.copiedInstallHomebrew': 'Homebrew 安装命令已复制到剪贴板。',
+      'a11y.copiedInstallCargo': 'Cargo 安装命令已复制到剪贴板。',
+      'a11y.copiedVerify': '验证安装命令已复制到剪贴板。',
+      'a11y.copiedMcp': '沙箱化 MCP 启动命令已复制到剪贴板。',
       'a11y.themeDark': '已切换为深色主题。',
       'a11y.themeLight': '已切换为浅色主题。',
       'a11y.langEn': '页面语言已切换为英文。',
@@ -505,10 +521,29 @@
     }
   };
 
+  var INSTALL_COMMANDS = {
+    npm: {
+      cmd: 'npm install -g wordx',
+      copyAriaKey: 'a11y.copyInstallNpm',
+      copiedStatusKey: 'a11y.copiedInstallNpm'
+    },
+    homebrew: {
+      cmd: 'brew install QianyeSu/tap/wordx',
+      copyAriaKey: 'a11y.copyInstallHomebrew',
+      copiedStatusKey: 'a11y.copiedInstallHomebrew'
+    },
+    cargo: {
+      cmd: 'cargo install --git https://github.com/QianyeSu/WordX wordx-cli',
+      copyAriaKey: 'a11y.copyInstallCargo',
+      copiedStatusKey: 'a11y.copiedInstallCargo'
+    }
+  };
+
   var state = {
     lang: 'en',
     theme: document.documentElement.getAttribute('data-theme') || 'light',
     tab: 'cli',
+    installTab: 'npm',
     stageIdx: 0,
     stagePaused: false,
     stageHoverPaused: false,
@@ -523,6 +558,7 @@
   var statusRaf = 0;
   var stageTablist = null;
   var codeTablist = null;
+  var installTablist = null;
 
   var desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : null;
   var isDraggingRuler = false;
@@ -939,6 +975,38 @@
     }
   }
 
+  function renderInstallTab(tabKey) {
+    if (!INSTALL_COMMANDS[tabKey]) {
+      tabKey = 'npm';
+    }
+    state.installTab = tabKey;
+
+    var tabs = document.querySelectorAll('.install-tab[data-install]');
+    var activeIdx = 0;
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute('data-install') === tabKey) {
+        activeIdx = i;
+        break;
+      }
+    }
+
+    if (installTablist) {
+      installTablist.sync(activeIdx);
+    }
+
+    var entry = INSTALL_COMMANDS[tabKey];
+    var cmdEl = document.getElementById('install-cmd');
+    if (cmdEl) {
+      cmdEl.textContent = entry.cmd;
+    }
+
+    var copyBtn = document.getElementById('copy-install-btn');
+    var dict = I18N[state.lang] || I18N.en;
+    if (copyBtn && dict[entry.copyAriaKey]) {
+      copyBtn.setAttribute('aria-label', dict[entry.copyAriaKey]);
+    }
+  }
+
   function syncNavToggleLabel() {
     var toggle = document.getElementById('nav-toggle');
     if (!toggle) {
@@ -1017,6 +1085,7 @@
     renderMarquee();
     renderStage(state.stageIdx, false);
     renderCodeTab(state.tab);
+    renderInstallTab(state.installTab);
     syncPromoAccessibilityLanguage();
     updateRulerLabelsLanguage();
     updateSectionMarks();
@@ -1816,6 +1885,14 @@
       }
     });
 
+    installTablist = initTablist({
+      tabs: document.querySelectorAll('.install-tab[data-install]'),
+      panel: document.getElementById('install-panel'),
+      onSelect: function (btn) {
+        renderInstallTab(btn.getAttribute('data-install'));
+      }
+    });
+
     applyTheme(state.theme, false);
     buildOdometer();
     buildRulerTape();
@@ -1902,16 +1979,26 @@
     var copyInstallBtn = document.getElementById('copy-install-btn');
     if (copyInstallBtn) {
       copyInstallBtn.addEventListener('click', function () {
-        var cmd = document.getElementById('install-cmd');
-        copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'npm install -g wordx', 'a11y.copiedInstall');
+        var entry = INSTALL_COMMANDS[state.installTab] || INSTALL_COMMANDS.npm;
+        copyWithFeedback(copyInstallBtn, entry.cmd, entry.copiedStatusKey);
       });
     }
 
-    var copyAltBtn = document.getElementById('copy-alt-btn');
-    if (copyAltBtn) {
-      copyAltBtn.addEventListener('click', function () {
-        var cmd = document.getElementById('install-alt-cmd');
-        copyWithFeedback(copyAltBtn, cmd ? cmd.textContent : '', 'a11y.copiedAlt');
+    var copyVerifyBtn = document.getElementById('copy-verify-btn');
+    if (copyVerifyBtn) {
+      copyVerifyBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('verify-cmd');
+        var text = cmd ? cmd.textContent.trim() : 'wordx doctor';
+        copyWithFeedback(copyVerifyBtn, text, 'a11y.copiedVerify');
+      });
+    }
+
+    var copyMcpBtn = document.getElementById('copy-mcp-btn');
+    if (copyMcpBtn) {
+      copyMcpBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('mcp-cmd');
+        var text = cmd ? cmd.textContent.trim() : '';
+        copyWithFeedback(copyMcpBtn, text, 'a11y.copiedMcp');
       });
     }
 
