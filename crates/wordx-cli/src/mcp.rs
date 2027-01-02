@@ -850,6 +850,63 @@ fn batch_op_tool_group(op: &BatchOp) -> &'static str {
     }
 }
 
+const SUPPORTED_BATCH_OPS: &[&str] = &[
+    "replace_text",
+    "insert_after",
+    "insert_before",
+    "delete_para",
+    "table_set_cell",
+    "table_append_row",
+    "checkbox",
+    "accept_all",
+    "strip_comments",
+    "unlink_citations",
+    "format_text",
+    "format_para",
+    "format_page",
+    "format_preset",
+    "cite_inject",
+    "figure_replace",
+    "figure_insert",
+    "figure_renumber",
+    "figure_sync",
+    "figure_reorder",
+    "comments_add",
+    "comments_resolve",
+    "table_sync",
+    "table_reorder",
+    "table_link",
+    "table_style",
+    "table_insert_row",
+    "table_delete_row",
+    "eq_sync",
+    "eq_link",
+    "review_accept",
+    "review_reject",
+    "footnote_add",
+    "footnote_delete",
+    "link_add",
+    "sanitize",
+    "cite_bib_init",
+    "cite_edit",
+    "cite_sync_preview",
+    "format_page_break",
+    "format_landscape",
+    "format_page_num",
+    "format_style_set",
+    "format_clear",
+    "format_toc",
+    "table_merge",
+    "table_split",
+    "table_widths",
+    "table_props",
+    "list_add",
+    "split",
+    "append_md",
+    "meta_set",
+    "header_footer_set",
+];
+
 fn batch_op_name(op: &BatchOp) -> &'static str {
     match op {
         BatchOp::ReplaceText { .. } => "replace_text",
@@ -1020,6 +1077,127 @@ pub enum McpErrorCode {
     InternalError,
 }
 
+impl McpErrorCode {
+    pub fn default_retryable(self) -> bool {
+        matches!(self, Self::ConflictSha256 | Self::FileLocked)
+    }
+
+    pub fn default_hint(self) -> &'static str {
+        match self {
+            Self::ConflictSha256 => {
+                "The document changed since your last read. Call wordx_inspect to fetch the current sha256, re-read affected content if needed, and retry with the updated if_match value."
+            }
+            Self::InvalidSelector => {
+                "Check the selector, index, action name, or required arguments against the document structure (for example via wordx_inspect, wordx_outline, or wordx_read) and retry with valid parameters."
+            }
+            Self::PathDenied => {
+                "Ensure the target path is inside the configured --allow-dir / --allow-read-dir / --allow-write-dir sandbox, avoid '..' traversal, and check --read-only or --no-overwrite server restrictions."
+            }
+            Self::OoxmlValidationFailed => {
+                "Run wordx_validate on the document to inspect structural or XML errors, or check that the input file is an unencrypted valid .docx package."
+            }
+            Self::FileLocked => {
+                "Close the document in Microsoft Word or wait for the other process to release the lock, then retry the operation."
+            }
+            Self::ToolsetDisabled => {
+                "This tool or batch operation is outside the active --toolset filter. Restart the MCP server with the required toolset enabled or use an enabled tool."
+            }
+            Self::ZipBombRejected => {
+                "The archive exceeded safe ZIP decompression limits. Verify the .docx file is not corrupted or maliciously compressed before retrying."
+            }
+            Self::InternalError => {
+                "Verify the input file path and arguments, inspect the error message, and run wordx_validate if the document may be malformed."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct McpErrorPayload {
+    code: McpErrorCode,
+    message: String,
+    retryable: bool,
+    hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
+}
+
+fn parse_table_out_of_range(err_msg: &str) -> Option<(usize, usize)> {
+    let rest = err_msg.strip_prefix("table index ")?;
+    let (idx_str, after_idx) = rest.split_once(" out of range")?;
+    let requested_table = idx_str.trim().parse::<usize>().ok()?;
+    let table_count = if let Some((_, after_avail)) = after_idx.split_once("available tables:") {
+        after_avail
+            .trim()
+            .trim_end_matches(')')
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())?
+    } else if let Some((_, after_range)) = after_idx.split_once("(0..") {
+        after_range
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())?
+    } else {
+        return None;
+    };
+    Some((requested_table, table_count))
+}
+
+fn build_mcp_error_payload(tool_name: &str, err_msg: &str) -> McpErrorPayload {
+    let code = classify_mcp_error(err_msg);
+    let retryable = code.default_retryable();
+    let mut hint = code.default_hint().to_string();
+    let mut details = None;
+
+    if let Some((requested_table, table_count)) = parse_table_out_of_range(err_msg) {
+        if table_count == 0 {
+            hint = "The document contains 0 tables. Call wordx_table_read without 'table' to confirm the available tables.".to_string();
+            details = Some(json!({
+                "requested_table": requested_table,
+                "table_count": 0,
+            }));
+        } else {
+            hint = format!(
+                "Valid table indices are 0..{table_count} ({table_count} table(s) available). Call wordx_table_read without 'table' to list all tables."
+            );
+            details = Some(json!({
+                "requested_table": requested_table,
+                "table_count": table_count,
+                "valid_range": format!("0..{table_count}"),
+            }));
+        }
+    } else if tool_name == "wordx_batch"
+        && (err_msg.contains("invalid 'ops' batch array")
+            || err_msg.contains("missing array argument 'ops'"))
+    {
+        hint = format!(
+            "Pass 'ops' as a JSON array of objects, each with a valid 'op' field. Supported ops: {}",
+            SUPPORTED_BATCH_OPS.join(", ")
+        );
+        details = Some(json!({
+            "supported_ops": SUPPORTED_BATCH_OPS,
+        }));
+    }
+
+    McpErrorPayload {
+        code,
+        message: err_msg.to_string(),
+        retryable,
+        hint,
+        details,
+    }
+}
+
+fn wrap_list_envelope<T: Serialize>(items: Vec<T>) -> Result<Value, String> {
+    let total = items.len();
+    let items_val = serde_json::to_value(items).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "total": total,
+        "items": items_val,
+    }))
+}
+
 fn classify_mcp_error(msg: &str) -> McpErrorCode {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("concurrent modification") || lower.contains("expected sha256") {
@@ -1043,6 +1221,8 @@ fn classify_mcp_error(msg: &str) -> McpErrorCode {
         McpErrorCode::PathDenied
     } else if lower.contains("selector")
         || lower.contains("out of range")
+        || lower.contains("invalid 'ops' batch array")
+        || lower.contains("missing array argument")
         || lower.contains("unknown wordx_")
         || lower.contains("unknown action")
         || lower.contains("unknown view")
@@ -2627,27 +2807,44 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
 
                 match res {
                     Ok(val) => {
+                        let mut obj = match val {
+                            Value::Object(map) => map,
+                            other => {
+                                let mut map = serde_json::Map::new();
+                                map.insert("value".to_string(), other);
+                                map
+                            }
+                        };
+                        let fenced = opts.untrusted_fence && is_untrusted_doc_read(name, &args);
                         let compact =
-                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                        let text = if opts.untrusted_fence && is_untrusted_doc_read(name, &args) {
+                            serde_json::to_string(&obj).unwrap_or_else(|_| "{}".to_string());
+                        let text = if fenced {
                             wrap_untrusted_fence(&compact)
                         } else {
                             compact
                         };
+                        if fenced {
+                            obj.insert("untrusted".to_string(), Value::Bool(true));
+                        }
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
                                 "content": [{ "type": "text", "text": text }],
+                                "structuredContent": Value::Object(obj),
                                 "isError": false
                             }
                         })
                     }
                     Err(err_msg) => {
-                        let code = classify_mcp_error(&err_msg);
-                        let payload = json!({
-                            "code": code,
-                            "message": err_msg,
+                        let err_payload = build_mcp_error_payload(name, &err_msg);
+                        let payload = serde_json::to_value(&err_payload).unwrap_or_else(|_| {
+                            json!({
+                                "code": err_payload.code,
+                                "message": err_payload.message,
+                                "retryable": err_payload.retryable,
+                                "hint": err_payload.hint,
+                            })
                         });
                         let payload_text =
                             serde_json::to_string(&payload).unwrap_or_else(|_| err_msg.clone());
@@ -4425,14 +4622,24 @@ fn dispatch_tool_with_opts(
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
             if let Some(t_idx) = opt_usize(args, "table") {
-                let tbl = cached
-                    .doc_index
-                    .tables
-                    .get(t_idx)
-                    .ok_or_else(|| format!("table index {t_idx} out of range"))?;
+                let table_count = cached.doc_index.tables.len();
+                let tbl = cached.doc_index.tables.get(t_idx).ok_or_else(|| {
+                    if table_count == 0 {
+                        format!("table index {t_idx} out of range (available tables: 0)")
+                    } else {
+                        format!(
+                            "table index {t_idx} out of range (0..{table_count}; available tables: {table_count})"
+                        )
+                    }
+                })?;
                 let rows =
                     parse_table_structure(&cached.doc_xml, tbl.span).map_err(|e| e.to_string())?;
-                serde_json::to_value(rows).map_err(|e| e.to_string())
+                let total = rows.len();
+                Ok(json!({
+                    "table": t_idx,
+                    "total": total,
+                    "items": serde_json::to_value(rows).map_err(|e| e.to_string())?,
+                }))
             } else {
                 #[derive(Serialize)]
                 struct TblMeta {
@@ -4455,7 +4662,7 @@ fn dispatch_tool_with_opts(
                         parent_table_idx: t.parent_table_idx,
                     })
                     .collect();
-                serde_json::to_value(list).map_err(|e| e.to_string())
+                wrap_list_envelope(list)
             }
         }
         "wordx_cite_list" => {
@@ -4806,7 +5013,7 @@ fn dispatch_tool_with_opts(
                     .ok();
                 let figs = list_figures(&cached.doc_xml, rels_xml.as_deref())
                     .map_err(|e| e.to_string())?;
-                serde_json::to_value(figs).map_err(|e| e.to_string())
+                wrap_list_envelope(figs)
             }
         }
         "wordx_format_inspect" => {
@@ -4858,7 +5065,7 @@ fn dispatch_tool_with_opts(
                     let sections =
                         list_sections_with_settings(&cached.doc_xml, settings_xml.as_deref())
                             .map_err(|e| e.to_string())?;
-                    serde_json::to_value(sections).map_err(|e| e.to_string())
+                    wrap_list_envelope(sections)
                 }
                 "styles" => {
                     let styles = if cached.pkg.has_part("word/styles.xml") {
@@ -4870,7 +5077,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         Vec::new()
                     };
-                    serde_json::to_value(styles).map_err(|e| e.to_string())
+                    wrap_list_envelope(styles)
                 }
                 "fonts" => {
                     let rep =
@@ -4911,7 +5118,7 @@ fn dispatch_tool_with_opts(
                     let (rs, re_excl) = parse_range(Some(r), idx.paragraphs.len())?;
                     entries.retain(|e| e.para_idx.is_some_and(|p| p >= rs && p < re_excl));
                 }
-                serde_json::to_value(entries).map_err(|e| e.to_string())
+                wrap_list_envelope(entries)
             }
             Some("replace") => {
                 let mut ctx =
@@ -7030,7 +7237,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let entries = list_xrefs(&cached.doc_index);
-                    serde_json::to_value(entries).map_err(|e| e.to_string())
+                    wrap_list_envelope(entries)
                 }
                 "sync" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -7615,7 +7822,7 @@ fn dispatch_tool_with_opts(
                     } else {
                         Vec::new()
                     };
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -7847,7 +8054,7 @@ fn dispatch_tool_with_opts(
                                 list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?,
                             );
                         }
-                        return serde_json::to_value(all_items).map_err(|e| e.to_string());
+                        return wrap_list_envelope(all_items);
                     }
                     let part_path = resolve_part_path(part_arg);
                     let rels_path = rels_part_for_source(&part_path);
@@ -7870,7 +8077,7 @@ fn dispatch_tool_with_opts(
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
                     };
                     let items = list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "check" => {
                     if is_all_parts {
@@ -9010,7 +9217,7 @@ fn dispatch_tool_with_opts(
                     let num_xml = cached.pkg.read_part_string("word/numbering.xml").ok();
                     let items = list_numbered_paragraphs(&cached.doc_xml, num_xml.as_deref())
                         .map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -9167,7 +9374,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let items = sdt_list(&cached.doc_xml).map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "get" => {
                     let selector = SdtSelector::from_args(
@@ -9216,7 +9423,7 @@ fn dispatch_tool_with_opts(
                     let cached = doc_cache.get_or_load(&input)?;
                     let items = list_bookmarks(&cached.doc_xml, include_internal)
                         .map_err(|e| e.to_string())?;
-                    serde_json::to_value(items).map_err(|e| e.to_string())
+                    wrap_list_envelope(items)
                 }
                 "add" => {
                     let mut ctx = McpMutationCtx::open_checked(
@@ -9478,7 +9685,7 @@ fn dispatch_tool_with_opts(
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
                     let charts = apply_chart_list(&cached.pkg)?;
-                    serde_json::to_value(charts).map_err(|e| e.to_string())
+                    wrap_list_envelope(charts)
                 }
                 "inspect" => {
                     let cached = doc_cache.get_or_load(&input)?;
@@ -11560,9 +11767,10 @@ mod tests {
         let r6: Value = serde_json::from_str(lines[5]).unwrap();
         let bms: Value =
             serde_json::from_str(r6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(bms.as_array().unwrap().len(), 1);
-        assert_eq!(bms[0]["name"], "sec_concl");
-        assert_eq!(bms[0]["paired"], true);
+        assert_eq!(bms["total"], 1);
+        assert_eq!(bms["items"].as_array().unwrap().len(), 1);
+        assert_eq!(bms["items"][0]["name"], "sec_concl");
+        assert_eq!(bms["items"][0]["paired"], true);
 
         let r7: Value = serde_json::from_str(lines[6]).unwrap();
         let val_out: Value =
@@ -13817,7 +14025,8 @@ mod tests {
         let sections: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        let arr = sections.as_array().unwrap();
+        assert_eq!(sections["total"], 2);
+        let arr = sections["items"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[1]["section_type"], "continuous");
         assert_eq!(arr[1]["columns"], 2);
@@ -14616,7 +14825,8 @@ mod tests {
         let metas: Value =
             serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        let meta_arr = metas.as_array().unwrap();
+        assert_eq!(metas["total"], 2);
+        let meta_arr = metas["items"].as_array().unwrap();
         assert_eq!(meta_arr.len(), 2);
         assert_eq!(meta_arr[0]["nesting_depth"], 0);
         assert!(meta_arr[0].get("parent_table_idx").is_none());
@@ -14626,17 +14836,19 @@ mod tests {
         let outer_rows: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(outer_rows[0]["cells"][0]["has_nested_table"], true);
+        assert_eq!(outer_rows["table"], 0);
+        assert_eq!(outer_rows["items"][0]["cells"][0]["has_nested_table"], true);
         assert_eq!(
-            outer_rows[0]["cells"][0]["text"],
+            outer_rows["items"][0]["cells"][0]["text"],
             "Outer Edited\nOuter After"
         );
 
         let inner_rows: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(inner_rows[0]["cells"][0]["text"], "InnerCell0");
-        assert_eq!(inner_rows[0]["cells"][1]["text"], "InnerCell1");
+        assert_eq!(inner_rows["table"], 1);
+        assert_eq!(inner_rows["items"][0]["cells"][0]["text"], "InnerCell0");
+        assert_eq!(inner_rows["items"][0]["cells"][1]["text"], "InnerCell1");
 
         let val: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
@@ -20557,10 +20769,20 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(list_after[0]["url"], "https://example.org/new-repo");
-        assert_eq!(list_after[0]["text"], "https://example.org/new-repo");
-        assert_eq!(list_after[1]["url"], "https://example.org/old-custom");
-        assert_eq!(list_after[1]["text"], "Custom Label");
+        assert_eq!(list_after["total"], 2);
+        assert_eq!(
+            list_after["items"][0]["url"],
+            "https://example.org/new-repo"
+        );
+        assert_eq!(
+            list_after["items"][0]["text"],
+            "https://example.org/new-repo"
+        );
+        assert_eq!(
+            list_after["items"][1]["url"],
+            "https://example.org/old-custom"
+        );
+        assert_eq!(list_after["items"][1]["text"], "Custom Label");
 
         // Header1 update verified via part-scoped list.
         let hdr_list: Value = serde_json::from_str(
@@ -20569,8 +20791,15 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(hdr_list[0]["url"], "https://example.org/new-header");
-        assert_eq!(hdr_list[0]["text"], "https://example.org/new-header");
+        assert_eq!(hdr_list["total"], 1);
+        assert_eq!(
+            hdr_list["items"][0]["url"],
+            "https://example.org/new-header"
+        );
+        assert_eq!(
+            hdr_list["items"][0]["text"],
+            "https://example.org/new-header"
+        );
 
         // Full package validation passes cleanly.
         let val_payload: Value = serde_json::from_str(
@@ -23425,7 +23654,8 @@ mod tests {
         assert!(split_rep["sha256_after"].as_str().is_some());
 
         let list_rep = parse_json(2);
-        assert_eq!(list_rep.as_array().unwrap().len(), 1);
+        assert_eq!(list_rep["total"], 1);
+        assert_eq!(list_rep["items"].as_array().unwrap().len(), 1);
 
         let rep_rep = parse_json(3);
         assert!(rep_rep["sha256_after"].as_str().is_some());
@@ -24190,7 +24420,8 @@ mod tests {
         assert_eq!(r1["even_and_odd_headers"], true);
 
         let secs = parse_body(1);
-        let arr = secs.as_array().unwrap();
+        assert_eq!(secs["total"], 2);
+        let arr = secs["items"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["margins"]["gutter"], 284);
         assert_eq!(arr[1]["margins"]["gutter"], 400);
@@ -25622,6 +25853,338 @@ mod tests {
             !bbt_err_resp.to_string().contains(&outside_dir_s),
             "BBT fallback denial leaked host path: {bbt_err_resp}"
         );
+    }
+
+    #[test]
+    fn mcp_object_envelopes_and_structured_content_with_untrusted_fence() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_obj_envelopes");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("envelopes.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Envelopes"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>CellA</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let p = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // Call all eleven previously bare-array MCP handlers (including sub-actions)
+        let calls = vec![
+            ("wordx_table_read", json!({ "file": &p })),
+            ("wordx_table_read", json!({ "file": &p, "table": 0 })),
+            ("wordx_figure_list", json!({ "file": &p })),
+            (
+                "wordx_format_inspect",
+                json!({ "file": &p, "action": "sections" }),
+            ),
+            (
+                "wordx_format_inspect",
+                json!({ "file": &p, "action": "styles" }),
+            ),
+            ("wordx_math_render", json!({ "file": &p, "action": "list" })),
+            ("wordx_xref_sync", json!({ "file": &p, "action": "list" })),
+            ("wordx_footnote", json!({ "file": &p, "action": "list" })),
+            ("wordx_link", json!({ "file": &p, "action": "list" })),
+            (
+                "wordx_link",
+                json!({ "file": &p, "action": "list", "part": "all" }),
+            ),
+            ("wordx_list", json!({ "file": &p, "action": "ls" })),
+            ("wordx_sdt", json!({ "file": &p, "action": "list" })),
+            ("wordx_bookmark", json!({ "file": &p, "action": "list" })),
+            ("wordx_chart", json!({ "file": &p, "action": "list" })),
+        ];
+
+        let mut reqs = String::new();
+        for (idx, (tool, args)) in calls.iter().enumerate() {
+            reqs.push_str(&format!(
+                "{}\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                })
+            ));
+        }
+
+        // 1. Without --untrusted-fence: both content[0].text and structuredContent are JSON objects
+        let mut out_plain = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_plain,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let plain_resps: Vec<Value> = String::from_utf8(out_plain)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(plain_resps.len(), calls.len());
+
+        for (idx, resp) in plain_resps.iter().enumerate() {
+            let tool = calls[idx].0;
+            assert_eq!(resp["result"]["isError"], false, "{tool} failed: {resp}");
+            let text_val: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert!(
+                text_val.is_object(),
+                "{tool} content[0].text must be a JSON object, got: {text_val}"
+            );
+            assert!(
+                text_val["items"].is_array(),
+                "{tool} envelope missing array 'items': {text_val}"
+            );
+            assert!(
+                text_val["total"].is_u64(),
+                "{tool} envelope missing integer 'total': {text_val}"
+            );
+            assert_eq!(
+                text_val["total"].as_u64().unwrap() as usize,
+                text_val["items"].as_array().unwrap().len(),
+                "{tool} total must equal items.len()"
+            );
+            let sc = &resp["result"]["structuredContent"];
+            assert!(sc.is_object(), "{tool} structuredContent must be an object");
+            assert_eq!(sc, &text_val, "{tool} structuredContent must match text");
+            assert!(
+                sc.get("untrusted").is_none(),
+                "{tool} unfenced structuredContent must not set untrusted"
+            );
+        }
+
+        // 2. With --untrusted-fence: content[0].text is XML-fenced, structuredContent is parseable object with untrusted=true
+        let fenced_opts = McpOptions {
+            untrusted_fence: true,
+            ..McpOptions::default()
+        };
+        let mut out_fenced = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_fenced,
+            &sandbox,
+            &fenced_opts,
+            &cfg,
+        )
+        .unwrap();
+        let fenced_resps: Vec<Value> = String::from_utf8(out_fenced)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fenced_resps.len(), calls.len());
+
+        for (idx, resp) in fenced_resps.iter().enumerate() {
+            let tool = calls[idx].0;
+            assert_eq!(resp["result"]["isError"], false, "{tool} failed: {resp}");
+            let raw_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                raw_text.starts_with("<untrusted_docx_content>\n")
+                    && raw_text.ends_with("\n</untrusted_docx_content>"),
+                "{tool} content[0].text must remain XML-fenced under --untrusted-fence: {raw_text}"
+            );
+            let sc = &resp["result"]["structuredContent"];
+            assert!(
+                sc.is_object(),
+                "{tool} fenced structuredContent must be a JSON object"
+            );
+            assert_eq!(
+                sc["untrusted"], true,
+                "{tool} fenced structuredContent must set untrusted=true: {sc}"
+            );
+            assert!(
+                sc["items"].is_array(),
+                "{tool} fenced structuredContent must expose items directly: {sc}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_error_recovery_hints_retryable_and_handler_details() {
+        // 1. All 8 McpErrorCode variants expose default retryable + non-empty hint
+        let all_codes = [
+            (McpErrorCode::ConflictSha256, true),
+            (McpErrorCode::FileLocked, true),
+            (McpErrorCode::InvalidSelector, false),
+            (McpErrorCode::PathDenied, false),
+            (McpErrorCode::OoxmlValidationFailed, false),
+            (McpErrorCode::ToolsetDisabled, false),
+            (McpErrorCode::ZipBombRejected, false),
+            (McpErrorCode::InternalError, false),
+        ];
+        for (code, expected_retryable) in all_codes {
+            assert_eq!(
+                code.default_retryable(),
+                expected_retryable,
+                "unexpected default_retryable for {code:?}"
+            );
+            assert!(
+                !code.default_hint().trim().is_empty(),
+                "empty default_hint for {code:?}"
+            );
+        }
+        assert!(
+            McpErrorCode::ConflictSha256
+                .default_hint()
+                .contains("wordx_inspect"),
+            "ConflictSha256 hint must direct caller to wordx_inspect"
+        );
+
+        // 2. Live MCP error responses for table out-of-range (0 tables & 1 table), batch invalid op, and ConflictSha256
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_err_hints");
+        let dir = _dir_guard.path().to_path_buf();
+        let no_tbl_doc = dir.join("no_tables.docx");
+        let one_tbl_doc = dir.join("one_table.docx");
+        apply_new(&no_tbl_doc, "blank", "a4", None, None, false).unwrap();
+        apply_new(&one_tbl_doc, "blank", "a4", None, None, false).unwrap();
+
+        let mut pkg = DocxPackage::open(&one_tbl_doc).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &one_tbl_doc,
+            &one_tbl_doc,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let p0 = no_tbl_doc.display().to_string();
+        let p1 = one_tbl_doc.display().to_string();
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p0, "table": 0 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p1, "table": 5 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &p1,
+                        "ops": [{ "op": "not_a_real_op" }]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": { "file": &p1, "para": "p0", "old": "Hello", "new": "Hi", "if_match": bad_sha }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        // Resp 1: 0-table document
+        let sc0 = &resps[0]["result"]["structuredContent"];
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(sc0["code"], "INVALID_SELECTOR");
+        assert_eq!(sc0["retryable"], false);
+        assert!(sc0["hint"].as_str().unwrap().contains("0 tables"));
+        assert_eq!(sc0["details"]["table_count"], 0);
+        assert_eq!(sc0["details"]["requested_table"], 0);
+
+        // Resp 2: 1-table document, out-of-range index 5
+        let sc1 = &resps[1]["result"]["structuredContent"];
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(sc1["code"], "INVALID_SELECTOR");
+        assert_eq!(sc1["retryable"], false);
+        assert!(sc1["hint"].as_str().unwrap().contains("0..1"));
+        assert_eq!(sc1["details"]["table_count"], 1);
+        assert_eq!(sc1["details"]["requested_table"], 5);
+        assert_eq!(sc1["details"]["valid_range"], "0..1");
+
+        // Resp 3: wordx_batch invalid op
+        let sc2 = &resps[2]["result"]["structuredContent"];
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert_eq!(sc2["code"], "INVALID_SELECTOR");
+        assert_eq!(sc2["retryable"], false);
+        let batch_hint = sc2["hint"].as_str().unwrap();
+        assert!(batch_hint.contains("replace_text"));
+        assert!(batch_hint.contains("header_footer_set"));
+        let ops_list = sc2["details"]["supported_ops"].as_array().unwrap();
+        assert_eq!(ops_list.len(), SUPPORTED_BATCH_OPS.len());
+
+        // Resp 4: ConflictSha256
+        let sc3 = &resps[3]["result"]["structuredContent"];
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(sc3["code"], "CONFLICT_SHA256");
+        assert_eq!(sc3["retryable"], true);
+        assert!(sc3["hint"].as_str().unwrap().contains("wordx_inspect"));
+
+        // Verify content[0].text mirrors structuredContent on every error
+        for resp in &resps {
+            let parsed_text: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed_text, resp["result"]["structuredContent"]);
+        }
     }
 
     #[test]
