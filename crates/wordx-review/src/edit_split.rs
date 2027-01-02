@@ -1489,7 +1489,7 @@ pub fn edit_split_paragraph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bookmarks::validate_bookmarks;
+    use crate::validate_scan::PartValidationScan;
     use wordx_cite::validate_citations;
 
     fn wrap_doc(body_inner: &str) -> String {
@@ -1710,7 +1710,11 @@ mod tests {
 
         let idx2 = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx2).is_ok());
-        assert!(validate_bookmarks(&updated).is_empty());
+        assert!(
+            PartValidationScan::scan("word/document.xml", &updated)
+                .bookmark_issues
+                .is_empty()
+        );
     }
 
     #[test]

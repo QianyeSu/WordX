@@ -8,7 +8,7 @@ use wordx_review::layout::{
 use wordx_review::rich::{RichMode, compile_inline_xml};
 use wordx_review::textbox::{TextboxSelector, replace_textbox_text};
 use wordx_review::track::reopen_ins_tag_with_id;
-use wordx_review::{NoteKind, accept_all_revisions, reject_all_revisions};
+use wordx_review::{NoteKind, RevisionFilter, accept_all_revisions, reject_revisions};
 use wordx_span::{DocumentIndex, OMML_NS_URI, RunStyle, verify_well_formed_xml};
 
 #[test]
@@ -581,7 +581,7 @@ fn textbox_protects_fallback_resync_guards_fldsimple_tbl_and_preserves_multiline
     let (accepted, _) = accept_all_revisions(&u_m, &idx_u).unwrap();
     let idx_acc = DocumentIndex::parse(&accepted).unwrap();
     assert_eq!(idx_acc.textboxes[0].text, "New One");
-    let (rejected, _) = reject_all_revisions(&u_m, &idx_u).unwrap();
+    let (rejected, _) = reject_revisions(&u_m, &idx_u, &RevisionFilter::default(), true).unwrap();
     let idx_rej = DocumentIndex::parse(&rejected).unwrap();
     assert_eq!(idx_rej.textboxes[0].text, "Old One\nOld Two");
 
@@ -602,7 +602,7 @@ fn textbox_protects_fallback_resync_guards_fldsimple_tbl_and_preserves_multiline
         DocumentIndex::parse(&acc2).unwrap().textboxes[0].text,
         "New One\nNew Two"
     );
-    let (rej2, _) = reject_all_revisions(&u_m2, &idx_u2).unwrap();
+    let (rej2, _) = reject_revisions(&u_m2, &idx_u2, &RevisionFilter::default(), true).unwrap();
     assert_eq!(
         DocumentIndex::parse(&rej2).unwrap().textboxes[0].text,
         "Old One\nOld Two"
